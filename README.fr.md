@@ -396,6 +396,16 @@ docker run --name new-api -d --restart always \
 
 📖 [Tutoriel avec des images](./docs/BT.md)
 
+| Emplacement | Responsabilité |
+| --- | --- |
+| `router/`, `middleware/`, `controller/` | Routes HTTP, contrôles d'accès et gestionnaires API |
+| `relay/` | Adaptateurs amont et routage des requêtes |
+| `service/`, `model/` | Logique métier et persistance |
+| [relaykit/](./relaykit/README.md) | Module Go autonome pour les DTO et conversions de protocoles |
+| [plugins/tasks/](./plugins/tasks/) | Extensions de tâches JavaScript ; contrat et limites de l'hôte dans [Task Plugin API v1](./pluginkit/v1.md) |
+| `web/` | Console web ; voir les [conventions frontend](./web/AGENTS.md) |
+| [electron/](./electron/README.md) | Application de bureau et packaging |
+
 Lisez [AGENTS.md](./AGENTS.md) avant de contribuer. Exécutez les vérifications adaptées : `make test` pour les modules Go ; `bun check -b`, `bun run lint`, `bun run test` et `bun run build` dans `web/` pour le frontend. Une modification de RelayKit nécessite aussi `GOWORK=off go build ./...` depuis `relaykit/`.
 
 </details>

@@ -41,7 +41,12 @@ const adminEntries = [
   'Users',
   'Redemption Codes',
   'System Info',
-  'Task Plugins',
+  'Plugins',
+  'Request processing',
+  'System Settings',
+]
+const superAdminEntries = [
+  'Request processing',
   'System Settings',
 ]
 
@@ -121,6 +126,15 @@ test('admins find their existing management and system settings pages in search'
   const entries = await searchEntriesFor(ROLE.ADMIN)
 
   expect(entries).toEqual(expect.arrayContaining(adminEntries))
+})
+
+test('super admins find Request processing right after Plugins', async () => {
+  const entries = await searchEntriesFor(ROLE.SUPER_ADMIN)
+
+  expect(entries).toEqual(expect.arrayContaining(superAdminEntries))
+  expect(entries.indexOf('Request processing')).toBe(
+    entries.indexOf('Plugins') + 1
+  )
 })
 
 test('pages hidden in the sidebar settings stay out of search', async () => {

@@ -69,8 +69,10 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 			}
 		}
 	})
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.AuthFlow{}, &model.TwoFA{}, &model.PasskeyCredential{}, &model.UserAccessToken{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.AuthFlow{}, &model.TwoFA{}, &model.PasskeyCredential{}, &model.UserAccessToken{}, &model.Option{}))
 	require.NoError(t, logDB.AutoMigrate(&model.Log{}, &model.AuditLog{}))
+	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
 	versionQuery := "SELECT version()"
 	if dialect == "sqlite" {
 		versionQuery = "SELECT sqlite_version()"
@@ -797,6 +799,60 @@ func TestUpdateUserSettingKeepsWhatTheRequestLeavesOut(t *testing.T) {
 			assert.Contains(t, recorder.Body.String(), fmt.Sprintf(`"success":%t`, tc.wantSuccess))
 			require.NoError(t, db.First(&user, user.Id).Error)
 			assert.Equal(t, tc.want, user.GetSetting())
+		})
+	}
+}
+
+func TestAdministratorsReadAndEditOwnAndPeerProfiles(t *testing.T) {
+	for _, self := range []bool{true, false} {
+		t.Run(fmt.Sprintf("self=%t", self), func(t *testing.T) {
+			db := setupManageUserTestDB(t)
+			require.NoError(t, authz.Init(db))
+			token := "admin-profile-fixture"
+			operator := model.User{Username: "profile-operator", Password: "private-hash", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, Quota: 1000, AuthVersion: 1, Group: "default", AffCode: "profile-operator", AccessToken: &token}
+			require.NoError(t, db.Create(&operator).Error)
+			target := operator
+			if !self {
+				target = model.User{Username: "profile-peer", Password: "peer-private-hash", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, Quota: 2000, AuthVersion: 1, Group: "default", AffCode: "profile-peer"}
+				require.NoError(t, db.Create(&target).Error)
+			}
+			root := model.User{Username: "profile-root", Role: common.RoleRootUser, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "profile-root"}
+			require.NoError(t, db.Create(&root).Error)
+			router := gin.New()
+			admin := router.Group("/api/user", middleware.AdminAuth())
+			admin.GET("/:id", GetUser)
+			admin.PUT("/", UpdateUser)
+			for _, tc := range []struct {
+				method, path, body string
+				success            bool
+			}{
+				{http.MethodGet, fmt.Sprintf("/api/user/%d", target.Id), "", true},
+				{http.MethodPut, "/api/user/", fmt.Sprintf(`{"id":%d,"username":%q,"display_name":"Updated admin","group":"default","remark":"updated note"}`, target.Id, target.Username), true},
+				{http.MethodPut, "/api/user/", fmt.Sprintf(`{"id":%d,"username":%q,"role":100,"display_name":"Escalation"}`, target.Id, target.Username), false},
+				{http.MethodPut, "/api/user/", fmt.Sprintf(`{"id":%d,"username":%q,"password":"unverified-password"}`, target.Id, target.Username), false},
+				{http.MethodPut, "/api/user/", fmt.Sprintf(`{"id":%d,"username":%q,"admin_permissions":{"channel":{"secret_view":true}}}`, target.Id, target.Username), false},
+				{http.MethodGet, fmt.Sprintf("/api/user/%d", root.Id), "", false},
+				{http.MethodPut, "/api/user/", fmt.Sprintf(`{"id":%d,"username":%q,"display_name":"Root change"}`, root.Id, root.Username), false},
+			} {
+				request := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+				request.Header.Set("Authorization", "Bearer "+token)
+				request.Header.Set("Content-Type", "application/json")
+				response := httptest.NewRecorder()
+				router.ServeHTTP(response, request)
+				var result struct{ Success bool }
+				require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+				assert.Equal(t, tc.success, result.Success, response.Body.String())
+				assert.NotContains(t, response.Body.String(), target.Password)
+				assert.NotContains(t, response.Body.String(), token)
+			}
+			var stored model.User
+			require.NoError(t, db.First(&stored, target.Id).Error)
+			assert.Equal(t, "Updated admin", stored.DisplayName)
+			assert.Equal(t, "updated note", stored.Remark)
+			assert.Equal(t, target.Quota, stored.Quota)
+			assert.Equal(t, target.Password, stored.Password)
+			assert.Equal(t, common.RoleAdminUser, stored.Role)
+			assert.EqualValues(t, 1, stored.AuthVersion)
 		})
 	}
 }

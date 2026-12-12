@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
 import { TaskPlugins } from '@/features/task-plugins'
+import { taskPluginsSearchSchema } from '@/features/task-plugins/lib/plugin-kinds'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -29,5 +30,6 @@ export const Route = createFileRoute('/_authenticated/task-plugins/')({
       throw redirect({ to: '/403' })
     }
   },
+  validateSearch: taskPluginsSearchSchema,
   component: TaskPlugins,
 })

@@ -195,3 +195,15 @@ it('admin cannot edit the audit permission even when the catalog is available', 
   await screen.findByDisplayValue('Managed admin')
   expect(screen.queryByRole('button', { name: label })).not.toBeInTheDocument()
 })
+
+it('an administrator saves a peer profile through the original drawer without editing its permission matrix', async () => {
+ const put = vi.spyOn(api, 'put').mockResolvedValue({ data: { success: true } })
+ const get = renderPermissions(10, true)
+ const name = await screen.findByDisplayValue('Managed admin')
+ await userEvent.clear(name)
+ await userEvent.type(name, 'Peer updated')
+ await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+ await waitFor(() => expect(put).toHaveBeenCalledWith('/api/user/', expect.objectContaining({ id: 2, display_name: 'Peer updated' }), {}))
+ expect(put.mock.calls[0][1]).not.toHaveProperty('admin_permissions')
+ expect(get).not.toHaveBeenCalledWith('/api/verify/methods', expect.anything())
+})
