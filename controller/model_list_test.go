@@ -1,11 +1,15 @@
 package controller
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,12 +20,14 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
 )
 
@@ -709,4 +715,301 @@ func TestSetupLoginDoesNotTouchPasswordWhenPasswordFieldOmitted(t *testing.T) {
 	var stored model.User
 	require.NoError(t, db.First(&stored, user.Id).Error)
 	assert.Equal(t, hashedPassword, stored.Password)
+}
+
+func TestCodexCatalogRoutes(t *testing.T) {
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			withSelfUseModeEnabled(t)
+			var hits atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				assert.Empty(t, r.Header.Get("Cookie"))
+				assert.Empty(t, r.Header.Get("X-Client-Only"))
+				if r.URL.Path == "/public" {
+					assert.Empty(t, r.Header.Get("Authorization"))
+					assert.Empty(t, r.Header.Get("X-Provider"))
+					assert.Empty(t, r.URL.RawQuery)
+					fmt.Fprint(w, `{"models":[{"slug":"gpt-6.3-astra","display_name":"Official","input_modalities":["text","audio"],"default_reasoning_level":"persistent","supported_reasoning_levels":[{"effort":"persistent"}],"node_repl_auto_review_required":true,"model_messages":{"instructions_template":"official","persistent_instructions":"persist","persistent_turn_budget":{"instructions":"work","deadline_template":"deadline","budget_seconds":100}}},{"slug":"public-only"}]}`)
+					return
+				}
+				assert.Equal(t, "client_version=0.177.3", r.URL.RawQuery)
+				switch r.Header.Get("Authorization") {
+				case "Bearer first":
+					assert.Equal(t, "local", r.Header.Get("X-Provider"))
+					fmt.Fprint(w, `{"models":[{"slug":"shared","default_reasoning_level":"missing","input_modalities":["image","bogus"],"supported_reasoning_levels":[{"effort":"high"}],"experimental_supported_tools":["a"],"additional_speed_tiers":["fast"],"service_tiers":[{"id":"priority","name":"Fast"}],"context_window":1024},{"slug":"shared","supported_reasoning_levels":[{"effort":"high"},{"effort":"medium"}],"supports_search_tool":true},{"slug":"blocked","experimental_supported_tools":["wrong-channel"]},{"slug":"gpt-6.3-astra","input_modalities":["text"],"node_repl_auto_review_required":false,"base_instructions":"unsafe","supported_reasoning_levels":[{"effort":"low"}]},{"slug":"alias","experimental_supported_tools":["raw-only"]},null,1]}`)
+				case "Bearer second":
+					assert.Equal(t, "/backend-api/codex/models", r.URL.Path)
+					assert.Equal(t, "test-account", r.Header.Get("ChatGPT-Account-Id"))
+					fmt.Fprint(w, `{"models":[{"slug":"shared","input_modalities":["text","audio"],"default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low"}],"experimental_supported_tools":["a","b"],"additional_speed_tiers":["other"],"service_tiers":[{"id":"priority"},{"id":"standard"}],"supports_search_tool":false,"context_window":2048,"shell_type":"invalid","truncation_policy":{"mode":"bad"}},{"slug":"blocked","experimental_supported_tools":["allowed"]},{"slug":"plain","experimental_supported_tools":["unavailable-here"]}],"data":[
+						{"id":"shared","service_tiers":[{"id":"data-speed"}]},
+						{"id":"shared","experimental_supported_tools":["data-tool"]},
+						{"id":"shared","context_window":4096},
+						{"id":"plain","supports_search_tool":true},
+						{"id":"blocked","object":"model","owned_by":"untrusted"},
+						{"id":"outside","input_modalities":["audio"]}]}`)
+				case "Bearer fail":
+					http.Error(w, "unavailable", 503)
+				default:
+					t.Error("unexpected source or client authentication")
+				}
+			}))
+			defer upstream.Close()
+			saved := codexCatalogs
+			codexCatalogs = &codexCatalogCache{officialURL: upstream.URL + "/public", slots: make(chan struct{}, 4)}
+			defer func() { codexCatalogs = saved }()
+			for i, channel := range []model.Channel{
+				{Key: "off\nfirst", Models: "shared,alias,blocked,denied", Priority: common.GetPointer(int64(90)), ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeyMode: constant.MultiKeyModePolling, MultiKeyStatusList: map[int]int{0: common.ChannelStatusManuallyDisabled}}, HeaderOverride: common.GetPointer(`{"*":true,"X-Provider":"local"}`), ModelMapping: common.GetPointer(`{"alias":"middle","middle":"gpt-6.3-astra"}`)},
+				{Key: `{"access_token":"second","account_id":"test-account"}`, Type: constant.ChannelTypeCodex, Models: "shared,blocked"},
+				{Key: "fail", Models: "shared,plain"},
+				{Key: "not-authorized", Models: "shared,other-group", Group: "private"},
+				{Key: "not-authorized", Models: "shared,off", Status: common.ChannelStatusManuallyDisabled},
+				{Key: "not-authorized", Models: "shared,disabled"},
+			} {
+				if channel.Group == "" {
+					channel.Group = "default"
+				}
+				if channel.Type == 0 {
+					channel.Type = constant.ChannelTypeOpenAI
+				}
+				channel.BaseURL = &upstream.URL
+				channel.Id = i + 1
+				require.NoError(t, channel.Insert())
+			}
+			for _, p := range []struct {
+				id   int
+				name string
+			}{{1, "blocked"}, {6, "shared"}, {6, "disabled"}} {
+				require.NoError(t, model.SetModelChannelDisabled(t.Context(), p.id, p.name, true))
+			}
+			invoke := func(path string, kind int, allowed ...string) gjson.Result {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodGet, path, nil)
+				c.Request.Header.Set("Cookie", "client-only")
+				c.Request.Header.Set("Authorization", "Bearer user-token")
+				c.Request.Header.Set("X-Client-Only", "private")
+				common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+				if allowed != nil {
+					limits := map[string]bool{}
+					for _, name := range allowed {
+						limits[name] = true
+					}
+					common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
+					common.SetContextKey(c, constant.ContextKeyTokenModelLimit, limits)
+				}
+				ListModels(c, kind)
+				require.Equal(t, http.StatusOK, recorder.Code)
+				return gjson.Parse(recorder.Body.String())
+			}
+			const path = "/v1/models?client_version=0.177.3"
+			for _, url := range []string{"/v1/models", "/v1/models?client_version=invalid", path + "&client_version=0.1.2", "/v1beta/openai/models?client_version=0.177.3"} {
+				assert.False(t, invoke(url, constant.ChannelTypeOpenAI).Get("models").Exists())
+			}
+			assert.True(t, invoke(path, constant.ChannelTypeAnthropic).Get("first_id").Exists())
+			assert.True(t, invoke(path, constant.ChannelTypeGemini).Get("models.0.name").Exists())
+			assert.Zero(t, hits.Load())
+			payload := invoke(path, constant.ChannelTypeOpenAI, "shared", "alias", "blocked", "plain", "disabled", "off", "other-group")
+			require.JSONEq(t, `["alias","blocked","plain","shared"]`, payload.Get("models.#.slug").Raw, payload.Raw)
+			assert.Equal(t, payload.Get("models.#.slug").Raw, payload.Get("data.#.id").Raw)
+			assert.NotContains(t, payload.Raw, "unsafe")
+			assert.NotContains(t, payload.Raw, "wrong-channel")
+			assert.NotContains(t, payload.Raw, "unavailable-here")
+			assert.JSONEq(t, `["allowed"]`, payload.Get("models.1.experimental_supported_tools").Raw)
+			assert.JSONEq(t, `["text"]`, payload.Get("models.2.input_modalities").Raw)
+			alias := payload.Get("models.0")
+			assert.JSONEq(t, `["persistent","low"]`, alias.Get("supported_reasoning_levels.#.effort").Raw)
+			assert.Equal(t, "persistent", alias.Get("default_reasoning_level").Str)
+			assert.True(t, alias.Get("node_repl_auto_review_required").Bool())
+			assert.Equal(t, "persist", alias.Get("model_messages.persistent_instructions").Str)
+			assert.EqualValues(t, 100, alias.Get("model_messages.persistent_turn_budget.budget_seconds").Int())
+			shared := payload.Get("models.3")
+			assert.JSONEq(t, `["image","text","audio"]`, shared.Get("input_modalities").Raw)
+			assert.JSONEq(t, `["high","medium","low"]`, shared.Get("supported_reasoning_levels.#.effort").Raw)
+			assert.Equal(t, "low", shared.Get("default_reasoning_level").Str)
+			assert.JSONEq(t, `["a","b","data-tool"]`, shared.Get("experimental_supported_tools").Raw)
+			assert.JSONEq(t, `["fast","other"]`, shared.Get("additional_speed_tiers").Raw)
+			assert.JSONEq(t, `["priority","standard","data-speed"]`, shared.Get("service_tiers.#.id").Raw)
+			assert.True(t, shared.Get("supports_search_tool").Bool())
+			assert.False(t, payload.Get("models.2.supports_search_tool").Bool())
+			assert.EqualValues(t, 4096, shared.Get("context_window").Int())
+			assert.Equal(t, "disabled", shared.Get("shell_type").Str)
+			assert.Equal(t, "tokens", shared.Get("truncation_policy.mode").Str)
+			assert.JSONEq(t, `["plain"]`, invoke(path, constant.ChannelTypeOpenAI, "plain").Get("models.#.slug").Raw)
+			global := model_setting.GetGlobalSettings()
+			old := global.PassThroughRequestEnabled
+			defer func() { global.PassThroughRequestEnabled = old }()
+			global.PassThroughRequestEnabled = true
+			raw := invoke(path, constant.ChannelTypeOpenAI, "alias")
+			assert.JSONEq(t, `["raw-only"]`, raw.Get("models.0.experimental_supported_tools").Raw)
+			assert.NotContains(t, raw.Raw, "persistent")
+			global.PassThroughRequestEnabled = false
+			require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 1).Update("setting", `{"pass_through_body_enabled":true}`).Error)
+			assert.JSONEq(t, raw.Raw, invoke(path, constant.ChannelTypeOpenAI, "alias").Raw)
+			assert.EqualValues(t, 5, hits.Load())
+			stored, err := model.GetChannelById(1, true)
+			require.NoError(t, err)
+			assert.Zero(t, stored.ChannelInfo.MultiKeyPollingIndex)
+			withSelfUseModeDisabled(t)
+			assert.JSONEq(t, `[]`, invoke(path, constant.ChannelTypeOpenAI, "plain").Get("models").Raw)
+		})
+	}
+}
+
+func TestCodexCatalogBoundedDiscovery(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch r.URL.Path {
+		case "/40":
+			fmt.Fprint(w, `{"models":[{"slug":"shared","input_modalities":["audio"]}]}`)
+		case "/39":
+			fmt.Fprint(w, `{"models":"malformed","data":[{"id":"shared","input_modalities":["image"]}]}`)
+		case "/2":
+			http.Redirect(w, r, "/disallowed", http.StatusTemporaryRedirect)
+		case "/disallowed":
+			t.Error("followed redirect")
+		case "/3":
+			fmt.Fprint(w, `{"models":[`)
+		default:
+			fmt.Fprint(w, `{"models":[{"slug":"shared"}]}`)
+		}
+	}))
+	defer server.Close()
+	cache := &codexCatalogCache{officialURL: server.URL + "/official", slots: make(chan struct{}, 4)}
+	var sources []codexSource
+	for i := 1; i <= 40; i++ {
+		r, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/%d", server.URL, i), nil)
+		require.NoError(t, err)
+		sources = append(sources, codexSource{channel: &model.Channel{Id: i}, request: r})
+	}
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Go(func() {
+			indexes := cache.load(t.Context(), sources, false)
+			assert.Empty(t, indexes[2])
+			assert.Empty(t, indexes[3])
+			assert.Equal(t, []codexMetadata{{"id": "shared", "input_modalities": []any{"image"}}}, indexes[39]["shared"])
+			assert.Equal(t, []codexMetadata{{"slug": "shared", "input_modalities": []any{"audio"}}}, indexes[40]["shared"])
+		})
+	}
+	wg.Wait()
+	assert.EqualValues(t, 41, calls.Load())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	assert.NotEmpty(t, cache.load(ctx, sources, false)[40])
+}
+
+func TestCodexCatalogCompactAliases(t *testing.T) {
+	const name = "gpt-6.3-astra"
+	entry := mergeCodexModel(name, offlineCodex[name], nil)
+	assert.Contains(t, entry["input_modalities"], "audio")
+	assert.True(t, slices.ContainsFunc(entry["supported_reasoning_levels"].([]map[string]string), func(item map[string]string) bool { return item["effort"] == "persistent" }))
+	assert.Equal(t, true, entry["node_repl_auto_review_required"])
+	template := strings.Repeat("a", 100000)
+	rows := []codexMetadata{{"model_messages": map[string]any{"instructions_template": template}}}
+	var models []codexMetadata
+	for i := range 50 {
+		models = append(models, mergeCodexModel(fmt.Sprintf("alias-%d", i), rows, nil))
+	}
+	body, err := encodeCodexCatalog(models, nil)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, len(body), 1<<20)
+	assert.Len(t, gjson.GetBytes(body, "models").Array(), 50)
+	assert.Equal(t, template, gjson.GetBytes(body, "models.0.model_messages.instructions_template").Str)
+	assert.True(t, gjson.GetBytes(body, "models.49.base_instructions").Exists())
+
+	// When the compatibility data array alone pushes the response over
+	// the discovery limit, every authorized slug still has to survive.
+	models = nil
+	var data []dto.OpenAIModels
+	for i := range 2500 {
+		id := fmt.Sprintf("plain-model-%04d", i)
+		models = append(models, mergeCodexModel(id, nil, nil))
+		data = append(data, dto.OpenAIModels{Id: id, Object: "model", OwnedBy: "local"})
+	}
+	body, err = encodeCodexCatalog(models, data)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, len(body), 1<<20)
+	assert.EqualValues(t, 2500, gjson.GetBytes(body, "models.#").Int())
+	assert.False(t, gjson.GetBytes(body, "data").Exists())
+}
+
+func TestCodexCatalogNestedGateway(t *testing.T) {
+	cache := &codexCatalogCache{slots: make(chan struct{}, 2)}
+	var sources []codexSource
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/public" {
+			fmt.Fprint(w, `{"models":[]}`)
+			return
+		}
+		calls.Add(1)
+		assert.Equal(t, catalogVia, r.Header.Get("Via"))
+		nested := cache.load(r.Context(), sources, true)
+		assert.Empty(t, nested[1])
+		fmt.Fprint(w, `{"models":[{"slug":"nested","input_modalities":["audio"]}]}`)
+	}))
+	defer server.Close()
+	cache.officialURL = server.URL + "/public"
+	src := codexSource{channel: &model.Channel{Id: 1, Type: constant.ChannelTypeNewAPI, Key: "local", BaseURL: &server.URL}}
+	src.request = src.modelRequest("0.177.3")
+	sources = []codexSource{src}
+	index := cache.load(t.Context(), sources, false)
+	assert.NotEmpty(t, index[1]["nested"])
+	assert.EqualValues(t, 1, calls.Load())
+}
+
+func TestCodexCatalogAutoGroups(t *testing.T) {
+	setupModelListControllerTestDB(t)
+	withSelfUseModeEnabled(t)
+	oldGroups, oldRatios := setting.UserUsableGroups2JSONString(), ratio_setting.GroupRatio2JSONString()
+	defer func() {
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(oldGroups))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldRatios))
+	}()
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"default","vip":"vip"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":1}`))
+	saved := codexCatalogs
+	defer func() { codexCatalogs = saved }()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Authorization") {
+		case "Bearer vip":
+			fmt.Fprint(w, `{"models":[{"slug":"shared","input_modalities":["audio"]}]}`)
+		case "Bearer default":
+			fmt.Fprint(w, `{"models":[{"slug":"shared","input_modalities":["image"]}]}`)
+		default:
+			fmt.Fprint(w, `{"models":[]}`)
+		}
+	}))
+	defer upstream.Close()
+	codexCatalogs = &codexCatalogCache{officialURL: upstream.URL, slots: make(chan struct{}, 2)}
+	for _, group := range []string{"default", "vip"} {
+		ch := model.Channel{Key: group, Group: group, Models: "shared," + group, Type: constant.ChannelTypeOpenAI, BaseURL: &upstream.URL}
+		require.NoError(t, ch.Insert())
+	}
+	invoke := func(groups []string) gjson.Result {
+		r := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(r)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/models?client_version=0.177.3", nil)
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyTokenGroup, "auto")
+		common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, groups)
+		ListModels(c, constant.ChannelTypeOpenAI)
+		require.Equal(t, http.StatusOK, r.Code)
+		return gjson.GetBytes(r.Body.Bytes(), "models")
+	}
+	both := invoke([]string{"default", "vip"})
+	assert.JSONEq(t, `["default","shared","vip"]`, both.Get("#.slug").Raw)
+	assert.JSONEq(t, `["image","audio"]`, both.Get("1.input_modalities").Raw)
+	vip := invoke([]string{"vip"})
+	assert.JSONEq(t, `["shared","vip"]`, vip.Get("#.slug").Raw)
+	assert.JSONEq(t, `["audio"]`, vip.Get("0.input_modalities").Raw)
+	require.NoError(t, model.SetModelChannelDisabled(t.Context(), 2, "shared", true))
+	assert.JSONEq(t, `["vip"]`, invoke([]string{"vip"}).Get("#.slug").Raw)
+	assert.JSONEq(t, `[]`, invoke([]string{}).Raw)
 }

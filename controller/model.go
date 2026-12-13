@@ -264,10 +264,13 @@ func ListModels(c *gin.Context, modelType int) {
 		}
 	}
 	models := service.GetGroupsEnabledModels(ownerGroups)
-	models, err = service.FilterInvocableModelNames(c.Request.Context(), models, ownerGroups)
-	if err != nil {
-		common.ApiError(c, err)
-		return
+	version := codexCatalogVersion(c, modelType)
+	if version == "" {
+		models, err = service.FilterInvocableModelNames(c.Request.Context(), models, ownerGroups)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	}
 	for _, modelName := range models {
 		if modelLimitEnable {
@@ -280,6 +283,13 @@ func ListModels(c *gin.Context, modelType int) {
 			continue
 		}
 		userModelNames = append(userModelNames, modelName)
+	}
+
+	if version != "" {
+		// Codex needs the individually authorized connections, not just the
+		// names for which at least one connection remains enabled.
+		listCodexModels(c, userModelNames, ownerGroups, version)
+		return
 	}
 
 	ownerByModel := map[string]string{}
