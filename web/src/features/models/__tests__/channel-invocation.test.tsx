@@ -24,6 +24,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
 
 import { ModelConnections } from '../components/model-connections'
+import { ModelReasoningPanel } from '../components/model-reasoning-panel'
 import type { Model, ModelChannelConnection } from '../types'
 
 const model: Model = {
@@ -44,16 +45,12 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-function mount() {
+function mount(content = <ModelConnections model={model} />) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
   clients.push(client)
-  render(
-    <QueryClientProvider client={client}>
-      <ModelConnections model={model} />
-    </QueryClientProvider>
-  )
+  render(<QueryClientProvider client={client}>{content}</QueryClientProvider>)
 }
 
 function connections(): ModelChannelConnection[] {
@@ -179,4 +176,71 @@ it('shows a retry action after loading fails and then displays the channels', as
   expect(
     await screen.findByRole('switch', { name: 'Allow channel-only on Primary' })
   ).toBeChecked()
+})
+
+it('saves effort restrictions, shows choices, protects the last level and restores defaults', async () => {
+  const levels = ['low', 'medium', 'high', 'xhigh', 'max']
+  let disabled: string[] = []
+  vi.spyOn(api, 'get').mockImplementation(async () => ({
+    data: {
+      success: true,
+      data: {
+        supported_efforts: levels,
+        disabled_efforts: disabled,
+        custom: false,
+      },
+    },
+  }))
+  const put = vi.spyOn(api, 'put').mockImplementation(async (url, payload) => {
+    const change = payload as { effort: string }
+    disabled = url.endsWith('/reset') ? [] : [...disabled, change.effort]
+    return { data: { success: true } }
+  })
+  mount(<ModelReasoningPanel model={model} />)
+  const user = userEvent.setup()
+  const xhigh = await screen.findByRole('switch', { name: 'xhigh' })
+  expect(xhigh).toBeChecked()
+  xhigh.focus()
+  await user.keyboard(' ')
+  await waitFor(() => expect(xhigh).not.toBeChecked())
+  expect(put).toHaveBeenCalledWith('/api/models/reasoning_effort_status', {
+    model_name: 'channel-only',
+    effort: 'xhigh',
+    enabled: false,
+  })
+  for (const name of ['max', 'high', 'medium']) {
+    const toggle = screen.getByRole('switch', { name })
+    await waitFor(() => expect(toggle).toBeEnabled())
+    await user.click(toggle)
+    await waitFor(() => expect(toggle).not.toBeChecked())
+    if (name === 'max') {
+      expect(
+        screen.getByText(/Available levels are low, medium, high\./)
+      ).toBeVisible()
+    }
+  }
+  expect(screen.getByRole('switch', { name: 'low' })).toHaveAttribute(
+    'aria-disabled',
+    'true'
+  )
+  await user.click(screen.getByRole('button', { name: 'Enable all levels' }))
+  await waitFor(() => expect(xhigh).toBeChecked())
+  expect(put).toHaveBeenLastCalledWith('/api/models/reasoning_efforts/reset', {
+    model_name: 'channel-only',
+  })
+})
+
+it('keeps the saved effort when a switch update fails', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: {
+      success: true,
+      data: { supported_efforts: ['low', 'high'], disabled_efforts: [] },
+    },
+  })
+  vi.spyOn(api, 'put').mockRejectedValue(new Error('offline'))
+  mount(<ModelReasoningPanel model={model} />)
+  const toggle = await screen.findByRole('switch', { name: 'high' })
+  await userEvent.setup().click(toggle)
+  expect(await screen.findByRole('alert')).toHaveTextContent('offline')
+  expect(toggle).toBeChecked()
 })

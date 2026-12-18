@@ -156,6 +156,9 @@ func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 			}
 		}
 	}
+	if denial := checkOutboundReasoning(c, info, jsonData); denial != nil {
+		return nil, denial
+	}
 	if apiErr := requestplugin.Egress(c, info, jsonData); apiErr != nil {
 		return nil, apiErr
 	}

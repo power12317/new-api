@@ -29,6 +29,7 @@ import (
 )
 
 func TestRelayKeepAliveDuringImagePreparation(t *testing.T) {
+	modelManagementDB(t, "sqlite", "")
 	settings := operation_setting.GetGeneralSetting()
 	previousEnabled, previousInterval := settings.PingIntervalEnabled, settings.PingIntervalSeconds
 	previousCount, previousMedia := constant.CountToken, constant.GetMediaToken
@@ -236,6 +237,7 @@ func TestStreamKeepAlivePreservesFastHTTPFailures(t *testing.T) {
 }
 
 func TestRelayKeepAliveHonorsStreamSettings(t *testing.T) {
+	modelManagementDB(t, "sqlite", "")
 	settings := operation_setting.GetGeneralSetting()
 	previousEnabled := settings.PingIntervalEnabled
 	previousCount, previousMedia, previousNonStreamMedia := constant.CountToken, constant.GetMediaToken, constant.GetMediaTokenNotStream

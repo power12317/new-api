@@ -247,6 +247,10 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState, create responsesWSCreateRequest) (apiErr *types.NewAPIError) {
 	policy := service.RequestPolicy(c)
 	modelName := create.Request.Model
+	originalEffort := ""
+	if create.Request.Reasoning != nil {
+		originalEffort = create.Request.Reasoning.Effort
+	}
 	started := time.Now()
 	var info *relaycommon.RelayInfo
 	billingPrepared := false
@@ -306,6 +310,10 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		if apiErr = s.restoreConnectionContext(c, modelName); apiErr != nil {
 			return apiErr
 		}
+		if apiErr = CheckReasoningRequest(c, types.RelayFormatOpenAIResponses, modelName, originalEffort); apiErr != nil {
+			service.RecordRelayErrorLog(c, 0, apiErr, &relaycommon.RelayInfo{OriginModelName: modelName})
+			return apiErr
+		}
 		info = relaycommon.GenRelayInfoResponses(c, &create.Request)
 		info.IsStream = true
 		info.SetRequestPluginIngress(ingressSteps, ingressRecord)
@@ -330,6 +338,10 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			var channel *appmodel.Channel
 			channel, apiErr = selectResponsesWSChannel(c, modelName, retry)
 			if apiErr != nil {
+				return apiErr
+			}
+			if apiErr = CheckReasoningRequest(c, types.RelayFormatOpenAIResponses, modelName, originalEffort); apiErr != nil {
+				service.RecordRelayErrorLog(c, 0, apiErr, &relaycommon.RelayInfo{OriginModelName: modelName})
 				return apiErr
 			}
 			service.AppendUsedChannel(c, channel.Id)
@@ -769,7 +781,7 @@ func reloadResponsesWSCreate(c *gin.Context, create *responsesWSCreateRequest) *
 // plugin stopped; it shows what the plugins did.
 func recordResponsesWSPluginError(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError) {
 	switch apiErr.GetErrorCode() {
-	case types.ErrorCodeRequestRejected, types.ErrorCodeRequestPluginFailed:
+	case types.ErrorCodeRequestRejected, types.ErrorCodeRequestPluginFailed, ReasoningDisabledCode:
 		service.RecordRelayErrorLog(c, info.ChannelId, apiErr, info)
 	}
 }

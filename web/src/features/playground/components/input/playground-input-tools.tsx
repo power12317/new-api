@@ -47,6 +47,7 @@ import type { ParameterEnabled, PlaygroundConfig } from '../../types'
 import { PlaygroundParameterPanel } from './playground-parameter-panel'
 
 type PlaygroundInputToolsProps = {
+  efforts?: string[]
   config: PlaygroundConfig
   disabled?: boolean
   hasMessages?: boolean
@@ -63,6 +64,7 @@ type PlaygroundInputToolsProps = {
 }
 
 export function PlaygroundInputTools({
+  efforts,
   config,
   disabled,
   hasMessages = false,
@@ -150,6 +152,7 @@ export function PlaygroundInputTools({
         </Tooltip>
 
         <PlaygroundParameterPanel
+          efforts={efforts}
           config={config}
           disabled={disabled}
           onConfigChange={onConfigChange}

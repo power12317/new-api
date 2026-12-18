@@ -66,6 +66,7 @@ export interface ContentPart {
 }
 
 export interface ChatCompletionRequest {
+  reasoning_effort?: string
   model: string
   group?: string
   messages: ChatCompletionMessage[]
@@ -119,6 +120,7 @@ export interface ChatCompletionResponse {
 
 // Configuration types
 export interface PlaygroundConfig {
+  reasoning_effort?: string
   model: string
   group: string
   temperature: number
@@ -141,6 +143,7 @@ export interface ParameterEnabled {
 
 // Model and group options
 export interface ModelOption {
+  efforts?: string[]
   label: string
   value: string
 }

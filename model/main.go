@@ -359,6 +359,7 @@ func migrateDB() error {
 		&TaskPlugin{},
 		&Model{},
 		&ModelChannelDisable{},
+		&ModelReasoningPolicy{},
 		&Vendor{},
 		&PrefillGroup{},
 		&Setup{},

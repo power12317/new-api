@@ -127,13 +127,19 @@ func hasCodexCapabilities(row codexMetadata) bool {
 	return false
 }
 
-func listCodexModels(c *gin.Context, names, groups []string, version string) {
+type codexModelInputs struct {
+	official, channel []codexMetadata
+	seen              map[string]bool
+	owner             *model.Channel
+	policyNames       []string
+}
+
+func codexModelInputsFor(c *gin.Context, names, groups []string, version string) (map[string]*codexModelInputs, error) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
 	defer cancel()
 	sources, err := codexSources(ctx, names, groups, version)
 	if err != nil {
-		common.ApiError(c, err)
-		return
+		return nil, err
 	}
 	catalogs := map[int]codexIndex{}
 	if len(sources) > 0 {
@@ -141,24 +147,22 @@ func listCodexModels(c *gin.Context, names, groups []string, version string) {
 	}
 	// Stable source order is independent of completion order and routing
 	// priority. Public metadata is consulted only by exact outbound identity.
-	type inputs struct {
-		official, channel []codexMetadata
-		seen              map[string]bool
-		owner             *model.Channel
-	}
-	byName := map[string]*inputs{}
-	owners := map[string]string{}
+	byName := map[string]*codexModelInputs{}
 	for _, src := range sources {
 		for _, name := range src.names {
 			in := byName[name]
 			if in == nil {
-				in = &inputs{seen: map[string]bool{}}
+				in = &codexModelInputs{seen: map[string]bool{}}
 				byName[name] = in
 			}
 			if prev := in.owner; prev == nil || src.channel.GetPriority() > prev.GetPriority() ||
 				(src.channel.GetPriority() == prev.GetPriority() && src.channel.GetWeight() > prev.GetWeight()) {
 				in.owner = src.channel
-				owners[name] = channelOwnerName(src.channel.Type)
+			}
+			for _, key := range model.ReasoningModelNames(name, src.aliases) {
+				if !slices.Contains(in.policyNames, key) {
+					in.policyNames = append(in.policyNames, key)
+				}
 			}
 			actual := src.actualModel(name)
 			if actual == "" {
@@ -175,11 +179,34 @@ func listCodexModels(c *gin.Context, names, groups []string, version string) {
 			in.channel = append(in.channel, catalogs[src.channel.Id][actual]...)
 		}
 	}
+	return byName, nil
+}
+
+func listCodexModels(c *gin.Context, names, groups []string, version string) {
+	byName, err := codexModelInputsFor(c, names, groups, version)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	var keys []string
+	owners := map[string]string{}
+	for name, in := range byName {
+		keys = append(keys, in.policyNames...)
+		owners[name] = channelOwnerName(in.owner.Type)
+	}
+	policies, err := model.LoadReasoningPolicies(c.Request.Context(), keys)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	models := make([]codexMetadata, 0, len(byName))
 	data := make([]dto.OpenAIModels, 0, len(byName))
 	for _, name := range slices.Sorted(maps.Keys(byName)) {
 		in := byName[name]
-		models = append(models, mergeCodexModel(name, in.official, in.channel))
+		row := mergeCodexModel(name, in.official, in.channel)
+		levels := model.EffectiveReasoningLevels(policies, in.policyNames)
+		filterReasoningLevels(row, levels.Disabled)
+		models = append(models, row)
 		data = append(data, buildOpenAIModel(name, owners))
 	}
 	wire, err := encodeCodexCatalog(models, data)

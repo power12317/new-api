@@ -88,7 +88,7 @@ func setupResponsesWSRequestTest(t *testing.T) (*model.User, *model.Token) {
 		setting.ModelRequestRateLimitMutex.Unlock()
 		require.NoError(t, sqlDB.Close())
 	})
-	require.NoError(t, db.AutoMigrate(&model.ModelChannelDisable{}, &model.User{}, &model.Token{}))
+	require.NoError(t, db.AutoMigrate(&model.ModelReasoningPolicy{}, &model.ModelChannelDisable{}, &model.User{}, &model.Token{}))
 	// The shared in-memory limiter outlives each database fixture. Give every
 	// user a separate quota bucket, including when the tests run with -count.
 	user := &model.User{Id: 5062000 + int(responsesWSTestUserSequence.Add(1)), Username: "responses-ws-user", Status: common.UserStatusEnabled, Group: "default", Quota: 1000, AuthVersion: 1}
@@ -1549,4 +1549,150 @@ func TestResponsesWebSocketPreRoutingRejectionsFollowHealthClassification(t *tes
 			assert.Zero(t, successes)
 		})
 	}
+}
+
+func TestReasoningRequestProtocols(t *testing.T) {
+	modelManagementDB(t, "sqlite", "")
+	require.NoError(t, i18n.Init())
+	for _, effort := range []string{"max", "xhigh"} {
+		require.NoError(t, model.SetReasoningEffort(t.Context(), "gpt-6-luna", effort, false, []string{"low", "medium", "high", "xhigh", "max"}, 1))
+	}
+	for _, tc := range []struct {
+		name   string
+		format types.RelayFormat
+		body   string
+		denied bool
+	}{
+		{"gpt-6-luna", types.RelayFormatOpenAI, `{"reasoning_effort":" XHIGH "}`, true},
+		{"gpt-6-luna", types.RelayFormatOpenAI, `{"reasoning":{"effort":"max"}}`, true},
+		{"gpt-6-luna", types.RelayFormatOpenAIResponses, `{"reasoning":{"effort":"max"}}`, true},
+		{"gpt-6-luna", types.RelayFormatClaude, `{"output_config":{"effort":"max"}}`, true},
+		{"gpt-6-luna", types.RelayFormatGemini, `{"generationConfig":{"thinkingConfig":{"thinkingLevel":"XHIGH"}}}`, true},
+		{"gpt-6-luna@effort:max", types.RelayFormatOpenAIResponses, "{}", true},
+		{"gpt-6-luna-xhigh", types.RelayFormatOpenAIResponses, "{}", true},
+		{"alias", types.RelayFormatOpenAI, `{"reasoning_effort":"xhigh"}`, true},
+		{"other", types.RelayFormatOpenAI, `{"reasoning_effort":"xhigh"}`, false},
+		{"gpt-6-luna", types.RelayFormatOpenAI, "{}", false},
+		{"gpt-6-luna", types.RelayFormatOpenAI, `{"reasoning_effort":"high"}`, false},
+		{"gpt-6-luna", types.RelayFormatOpenAI, `{"reasoning_effort":"low"}`, false},
+		{"gpt-6-luna", types.RelayFormatOpenAI, `{"reasoning_effort":"medium"}`, false},
+		{"gpt-6-luna", types.RelayFormatOpenAI, `{"reasoning_effort":"none"}`, false},
+		{"gpt-6-luna", types.RelayFormatOpenAI, `{"reasoning_effort":"minimal"}`, false},
+		{"gpt-6-luna", types.RelayFormatOpenAI, `{"reasoning_effort":"ultra"}`, false},
+		{"gpt-6-luna", types.RelayFormatOpenAIResponses, `{"reasoning":{"effort":"persistent"}}`, false},
+		{"gpt-6-luna", types.RelayFormatOpenAIResponses, `{"reasoning":{"effort":"max-plus-v2"}}`, false},
+		{"gpt-6-luna", types.RelayFormatClaude, `{"output_config":{"effort":"future"}}`, false},
+		{"gpt-6-luna", types.RelayFormatGemini, `{"generationConfig":{"thinkingConfig":{"thinkingLevel":"FUTURE"}}}`, false},
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/", strings.NewReader(tc.body))
+		c.Set("model_mapping", `{"alias":"intermediate","intermediate":"gpt-6-luna"}`)
+		denial := relay.CheckReasoningRequest(c, tc.format, tc.name, "")
+		common.CleanupBodyStorage(c)
+		if !tc.denied {
+			require.Nil(t, denial)
+			continue
+		}
+		require.NotNil(t, denial, tc.name)
+		assert.Equal(t, 403, denial.StatusCode)
+		assert.True(t, types.IsSkipRetryError(denial))
+		wire := denial.ToOpenAIError()
+		assert.Equal(t, "model_reasoning_effort_disabled", wire.Code)
+		assert.Contains(t, wire.Message, "low, medium, high")
+		var meta struct {
+			Allowed []string `json:"allowed_efforts"`
+		}
+		require.NoError(t, common.Unmarshal(wire.Metadata, &meta))
+		assert.Equal(t, []string{"low", "medium", "high"}, meta.Allowed)
+	}
+}
+
+func TestReasoningOnlyBlocksExplicitLevels(t *testing.T) {
+	modelManagementDB(t, "sqlite", "")
+	require.NoError(t, i18n.Init())
+	require.NoError(t, model.SetReasoningEffort(t.Context(), "example", "high", false, []string{"low", "high"}, 1))
+	for _, tc := range []struct {
+		name   string
+		format types.RelayFormat
+		body   string
+	}{
+		{"example", types.RelayFormatOpenAI, `{"reasoning":{"enabled":true}}`},
+		{"example", types.RelayFormatOpenAI, `{"reasoning":{"max_tokens":16000}}`},
+		{"example", types.RelayFormatClaude, `{"thinking":{"type":"adaptive"}}`},
+		{"example", types.RelayFormatClaude, `{"thinking":{"type":"enabled","budget_tokens":16000}}`},
+		{"example", types.RelayFormatGemini, `{"generationConfig":{"thinkingConfig":{"thinkingBudget":-1}}}`},
+		{"example@thinking:on", types.RelayFormatOpenAIResponses, `{}`},
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/", strings.NewReader(tc.body))
+		denial := relay.CheckReasoningRequest(c, tc.format, tc.name, "")
+		common.CleanupBodyStorage(c)
+		assert.Nil(t, denial, "%s %s", tc.name, tc.body)
+	}
+}
+
+func TestReasoningHTTPAndLockedSocket(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	var upstream atomic.Int32
+	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
+		for {
+			_, body, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			id := upstream.Add(1)
+			if id == 2 {
+				var request dto.OpenAIResponsesRequest
+				if assert.NoError(t, common.Unmarshal(body, &request)) && assert.NotNil(t, request.Reasoning) {
+					assert.Equal(t, "future-v2", request.Reasoning.Effort)
+				}
+			}
+			if ws.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_%d","status":"completed","model":"ws-billing","output":[],"usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`, id))) != nil {
+				return
+			}
+		}
+	})
+	fixture.httpUpstream = func(w http.ResponseWriter, _ *http.Request) { upstream.Add(1); w.WriteHeader(400) }
+	client := fixture.client
+	const create = `{"type":"response.create","model":"ws-billing","input":"test","reasoning":{"effort":"high"}}`
+	require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(create)))
+	require.Equal(t, "response.completed", readResponsesWSTestEvent(t, client)["type"])
+	require.NoError(t, model.SetReasoningEffort(t.Context(), "gpt-4o", "high", false, []string{"low", "high"}, 1))
+	// The cached capabilities for this model have never included future-v2.
+	require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(strings.Replace(create, "high", "future-v2", 1))))
+	require.Equal(t, "response.completed", readResponsesWSTestEvent(t, client)["type"])
+	require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(create)))
+	rejection := readResponsesWSTestEvent(t, client)
+	require.Equal(t, "error", rejection["type"], rejection)
+	assert.Equal(t, float64(403), rejection["status"])
+	for _, mode := range []string{"direct", "override", "passthrough"} {
+		effort := "high"
+		if mode == "override" {
+			effort = "low"
+			require.NoError(t, model.DB.Model(fixture.channel).Update("param_override", `{"reasoning":{"effort":"high"}}`).Error)
+		}
+		if mode == "passthrough" {
+			fixture.channel.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true, ResponsesWebSocketEnabled: true})
+			require.NoError(t, model.DB.Model(fixture.channel).Updates(map[string]any{"setting": fixture.channel.Setting, "param_override": nil}).Error)
+		}
+		req, err := http.NewRequest("POST", fixture.gatewayURL+"/v1/responses", strings.NewReader(fmt.Sprintf(`{"model":"ws-billing","input":"test","stream":true,"reasoning":{"effort":"%s"}}`, effort)))
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		data, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		require.NoError(t, err)
+		select {
+		case <-fixture.httpDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("HTTP relay did not finish", mode, resp.StatusCode, string(data))
+		}
+		assert.Equal(t, 403, resp.StatusCode, "%s %s", mode, data)
+		assert.Contains(t, string(data), "model_reasoning_effort_disabled")
+	}
+	fixture.closeAndWait(t)
+	assert.Equal(t, int32(2), upstream.Load())
+	assertResponsesWSAccounting(t, fixture, []int{1000, 1000})
 }

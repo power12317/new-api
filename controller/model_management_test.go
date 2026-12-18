@@ -67,7 +67,7 @@ func modelManagementDB(t *testing.T, kind, dsn string) *gorm.DB {
 	require.NoError(t, model.InitDB())
 	database = model.DB
 	model.LOG_DB = database
-	require.NoError(t, database.AutoMigrate(&model.Model{}, &model.Vendor{}, &model.Channel{}, &model.Ability{}, &model.Option{}, &model.User{}, &model.AuditLog{}, &model.ModelChannelDisable{}))
+	require.NoError(t, database.AutoMigrate(&model.Model{}, &model.Vendor{}, &model.Channel{}, &model.Ability{}, &model.Option{}, &model.User{}, &model.AuditLog{}, &model.ModelReasoningPolicy{}, &model.ModelChannelDisable{}))
 	for _, value := range restoreRatios {
 		require.NoError(t, value.restore("{}"))
 	}
@@ -1858,4 +1858,72 @@ func TestModelChannelDisableDatabaseMatrix(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestModelReasoningDatabaseMatrix(t *testing.T) {
+	for _, d := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(d.kind, func(t *testing.T) {
+			if d.env != "" && os.Getenv(d.env) == "" {
+				t.Skip("set " + d.env)
+			}
+			db := modelManagementDB(t, d.kind, os.Getenv(d.env))
+			const name = "gpt-6-luna"
+			var result struct {
+				Success bool
+				Data    modelEffortSettings
+			}
+			read := func() modelEffortSettings {
+				result.Data = modelEffortSettings{}
+				modelManagementRequest(t, GetModelReasoningEfforts, "GET", "/api/models/reasoning_efforts?model_name="+name, nil, &result)
+				require.True(t, result.Success)
+				return result.Data
+			}
+			all := []string{"low", "medium", "high", "xhigh", "max"}
+			assert.Equal(t, all, read().Allowed)
+			for _, effort := range []string{"xhigh", "max", "max"} {
+				modelManagementRequest(t, SetModelReasoningEffort, "PUT", "/api/models/reasoning_effort_status", map[string]any{"model_name": name, "effort": effort, "enabled": false}, &result)
+				require.True(t, result.Success)
+			}
+			for range 2 {
+				require.NoError(t, db.AutoMigrate(&model.ModelReasoningPolicy{}))
+			}
+			current := read()
+			assert.Equal(t, []string{"xhigh", "max"}, current.Disabled)
+			assert.Equal(t, all[:3], current.Allowed)
+			for _, effort := range []string{"high", "medium"} {
+				require.NoError(t, model.SetReasoningEffort(t.Context(), name, effort, false, all, 1))
+			}
+			assert.Error(t, model.SetReasoningEffort(t.Context(), name, "low", false, all, 1))
+			assert.Equal(t, []string{"low"}, read().Allowed)
+			require.NoError(t, model.SetReasoningEffort(t.Context(), name, "medium", true, all, 1))
+			assert.Equal(t, all[:2], read().Allowed)
+			modelManagementRequest(t, ResetModelReasoningEfforts, "PUT", "/api/models/reasoning_efforts/reset", map[string]any{"model_name": name}, &result)
+			require.True(t, result.Success)
+			assert.Equal(t, all, read().Allowed)
+		})
+	}
+}
+
+func TestReasoningModelCapabilities(t *testing.T) {
+	modelManagementDB(t, "sqlite", "")
+	var response struct {
+		Success bool
+		Data    modelEffortSettings
+	}
+	for name, want := range map[string][]string{
+		"claude-opus-5-5": {"low", "medium", "high", "xhigh", "max"},
+		"gemini-3-pro":    {"low", "high"},
+		"gpt-6.3-astra":   {"low", "medium", "high", "xhigh", "max", "ultra", "persistent"},
+	} {
+		modelManagementRequest(t, GetModelReasoningEfforts, "GET", "/api/models/reasoning_efforts?model_name="+name, nil, &response)
+		require.True(t, response.Success)
+		assert.Equal(t, want, response.Data.Allowed, name)
+	}
+	input := map[string]any{"model_name": "local", "enabled": false, "supported_efforts": []string{"low", "high", "custom"}, "effort": "custom"}
+	modelManagementRequest(t, SetModelReasoningEffort, "PUT", "/api/models/reasoning_effort_status", input, &response)
+	require.True(t, response.Success)
+	modelManagementRequest(t, GetModelReasoningEfforts, "GET", "/api/models/reasoning_efforts?model_name=local", nil, &response)
+	require.True(t, response.Success)
+	assert.True(t, response.Data.Custom)
+	assert.Equal(t, []string{"low", "high"}, response.Data.Allowed)
 }

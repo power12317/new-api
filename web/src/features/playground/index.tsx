@@ -41,8 +41,13 @@ export function Playground() {
     clearMessages,
   } = usePlaygroundState()
 
+  const efforts = models.find((item) => item.value === config.model)?.efforts
+  const activeConfig =
+    config.reasoning_effort && !efforts?.includes(config.reasoning_effort)
+      ? { ...config, reasoning_effort: undefined }
+      : config
   const { sendChat, stopGeneration, isGenerating } = useChatHandler({
-    config,
+    config: activeConfig,
     parameterEnabled,
     onMessageUpdate: updateMessages,
   })
@@ -96,7 +101,7 @@ export function Playground() {
       {/* Input area: center content and constrain to the same container width */}
       <div className='mx-auto w-full max-w-4xl'>
         <PlaygroundInput
-          config={config}
+          config={activeConfig}
           disabled={isGenerating}
           groups={groups}
           groupValue={config.group}

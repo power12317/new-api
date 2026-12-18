@@ -46,7 +46,7 @@ export async function sendChatCompletion(
  */
 export async function getUserModels(group: string): Promise<ModelOption[]> {
   const res = await api.get(API_ENDPOINTS.USER_MODELS, {
-    params: { group },
+    params: { group, reasoning_efforts: true },
   })
   const { data } = res
   requireServerSuccess(data)
@@ -57,6 +57,7 @@ export async function getUserModels(group: string): Promise<ModelOption[]> {
 
   return data.data.map((model: string) => ({
     label: model,
+    efforts: data.reasoning_efforts?.[model],
     value: model,
   }))
 }

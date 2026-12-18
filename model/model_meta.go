@@ -33,6 +33,8 @@ type BoundChannel struct {
 }
 
 type Model struct {
+	DisabledEfforts    []string       `json:"disabled_efforts,omitempty" gorm:"-"`
+	AllowedEfforts     []string       `json:"allowed_efforts,omitempty" gorm:"-"`
 	Id                 int            `json:"id"`
 	ModelName          string         `json:"model_name" gorm:"size:128;not null;uniqueIndex:uk_model_name_delete_at,priority:1"`
 	Description        string         `json:"description,omitempty" gorm:"type:text"`

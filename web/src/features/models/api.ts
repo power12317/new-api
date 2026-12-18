@@ -27,6 +27,7 @@ import type {
   GetVendorResponse,
   Model,
   ModelChannelConnection,
+  ModelReasoning,
   Vendor,
   SearchModelsParams,
   SyncUpstreamResponse,
@@ -108,6 +109,31 @@ export async function updateModelStatus(
 ): Promise<{ success: boolean; message?: string }> {
   const res = await api.put('/api/models/?status_only=true', { id, status })
   return res.data
+}
+
+export async function getModelReasoning(name: string): Promise<ModelReasoning> {
+  const response = await api.get('/api/models/reasoning_efforts', {
+    params: { model_name: name },
+  })
+  if (!response.data.success) {
+    throw createServerError(response.data, 'Failed to load')
+  }
+  return response.data.data
+}
+
+export async function setModelReasoning(change: {
+  model_name: string
+  effort?: string
+  enabled?: boolean
+  supported_efforts?: string[]
+}) {
+  const url = change.effort
+    ? '/api/models/reasoning_effort_status'
+    : '/api/models/reasoning_efforts/reset'
+  const response = await api.put(url, change)
+  if (!response.data.success) {
+    throw createServerError(response.data, 'Save failed')
+  }
 }
 
 export async function getModelChannelConnections(

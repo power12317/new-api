@@ -40,7 +40,7 @@ func setupRelayChannelDB(t *testing.T) *gorm.DB {
 	sqlDB, err := database.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, database.AutoMigrate(&model.ModelChannelDisable{}, &model.Channel{}))
+	require.NoError(t, database.AutoMigrate(&model.ModelReasoningPolicy{}, &model.ModelChannelDisable{}, &model.Channel{}))
 	model.DB = database
 	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
 	common.MemoryCacheEnabled = false

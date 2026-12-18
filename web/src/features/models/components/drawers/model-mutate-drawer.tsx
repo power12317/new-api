@@ -82,6 +82,7 @@ import {
 } from '../../lib/model-form'
 import type { Model } from '../../types'
 import { ModelConnections } from '../model-connections'
+import { ModelReasoningPanel } from '../model-reasoning-panel'
 
 export function ModelMutateDrawer(props: {
   open: boolean
@@ -265,7 +266,7 @@ export function ModelMutateDrawer(props: {
             }}
             className='shrink-0 px-4'
           >
-            <TabsList className='grid w-full grid-cols-3 group-data-horizontal/tabs:h-auto'>
+            <TabsList className='grid w-full grid-cols-2 group-data-horizontal/tabs:h-auto sm:grid-cols-4'>
               <TabsTrigger
                 value='metadata'
                 className='h-auto min-w-0 whitespace-normal'
@@ -285,6 +286,13 @@ export function ModelMutateDrawer(props: {
                 className='h-auto min-w-0 whitespace-normal'
               >
                 {t('Channels and groups')}
+              </TabsTrigger>
+              <TabsTrigger
+                value='reasoning'
+                disabled={!hasModelName}
+                className='h-auto min-w-0 whitespace-normal'
+              >
+                {t('Reasoning Effort')}
               </TabsTrigger>
             </TabsList>
           </Tabs>
@@ -671,6 +679,12 @@ export function ModelMutateDrawer(props: {
                 />
               )}
             </div>
+          )}
+          {props.open && section === 'reasoning' && savedModel && (
+            <ModelReasoningPanel
+              key={savedModel.model_name}
+              model={savedModel}
+            />
           )}
           {props.open && section === 'connections' && savedModel && (
             <ModelConnections model={savedModel} />

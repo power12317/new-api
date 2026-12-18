@@ -57,7 +57,7 @@ func setupModelListControllerTestDB(t *testing.T) *gorm.DB {
 	model.DB = db
 	model.LOG_DB = db
 
-	require.NoError(t, db.AutoMigrate(&model.ModelChannelDisable{}, &model.User{}, &model.Channel{}, &model.Ability{}, &model.Model{}, &model.Vendor{}))
+	require.NoError(t, db.AutoMigrate(&model.ModelReasoningPolicy{}, &model.ModelChannelDisable{}, &model.User{}, &model.Channel{}, &model.Ability{}, &model.Model{}, &model.Vendor{}))
 
 	t.Cleanup(func() {
 		sqlDB, err := db.DB()
@@ -831,6 +831,14 @@ func TestCodexCatalogRoutes(t *testing.T) {
 			assert.JSONEq(t, `["image","text","audio"]`, shared.Get("input_modalities").Raw)
 			assert.JSONEq(t, `["high","medium","low"]`, shared.Get("supported_reasoning_levels.#.effort").Raw)
 			assert.Equal(t, "low", shared.Get("default_reasoning_level").Str)
+			require.NoError(t, model.SetReasoningEffort(t.Context(), "shared", "low", false, []string{"low", "medium", "high"}, 1))
+			limited := invoke(path, constant.ChannelTypeOpenAI, "shared").Get("models.0")
+			assert.JSONEq(t, `["high","medium"]`, limited.Get("supported_reasoning_levels.#.effort").Raw)
+			assert.Equal(t, "medium", limited.Get("default_reasoning_level").Str)
+			require.NoError(t, model.SetReasoningEffort(t.Context(), "shared", "low", true, nil, 1))
+			restored := invoke(path, constant.ChannelTypeOpenAI, "shared").Get("models.0")
+			assert.JSONEq(t, shared.Get("supported_reasoning_levels").Raw, restored.Get("supported_reasoning_levels").Raw)
+			assert.Equal(t, "low", restored.Get("default_reasoning_level").Str)
 			assert.JSONEq(t, `["a","b","data-tool"]`, shared.Get("experimental_supported_tools").Raw)
 			assert.JSONEq(t, `["fast","other"]`, shared.Get("additional_speed_tiers").Raw)
 			assert.JSONEq(t, `["priority","standard","data-speed"]`, shared.Get("service_tiers.#.id").Raw)

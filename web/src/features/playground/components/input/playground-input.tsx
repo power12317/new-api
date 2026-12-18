@@ -126,6 +126,9 @@ export function PlaygroundInput({
             text={text}
             tools={
               <PlaygroundInputTools
+                efforts={
+                  models.find((item) => item.value === modelValue)?.efforts
+                }
                 config={config}
                 disabled={disabled}
                 hasMessages={hasMessages}

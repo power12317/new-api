@@ -647,11 +647,16 @@ func GetUserModels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    names,
-	})
+	response := gin.H{"success": true, "message": "", "data": names}
+	if c.Query("reasoning_efforts") == "true" {
+		levels, err := playgroundReasoningLevels(c, names, groupsToQuery)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		response["reasoning_efforts"] = levels
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 func UpdateUser(c *gin.Context) {

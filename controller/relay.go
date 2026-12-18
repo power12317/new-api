@@ -129,6 +129,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 	}()
 
+	if newAPIError = relay.CheckReasoningRequest(c, relayFormat, c.GetString("original_model"), ""); newAPIError != nil {
+		service.RecordRelayErrorLog(c, 0, newAPIError, &relaycommon.RelayInfo{OriginModelName: c.GetString("original_model")})
+		return
+	}
+
 	// Ingress takes the request plugin plan and may patch the stored body
 	// before it is parsed. A Realtime session runs its instances on its
 	// events instead.
@@ -176,6 +181,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 	}()
 
+	if newAPIError = relay.CheckParsedReasoning(c, relayInfo); newAPIError != nil {
+		service.RecordRelayErrorLog(c, 0, newAPIError, relayInfo)
+		return
+	}
 	generalSettings := operation_setting.GetGeneralSetting()
 	if relayFormat == types.RelayFormatClaude && relayInfo.IsStream && generalSettings.PingIntervalEnabled {
 		stopKeepAlive := helper.StartStreamKeepAlive(c, time.Duration(generalSettings.PingIntervalSeconds)*time.Second)
@@ -209,6 +218,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			logger.LogError(c, channelErr.Error())
 			newAPIError = channelErr
 			break
+		}
+		if retryParam.GetRetry() > 0 {
+			if newAPIError = relay.CheckReasoningRequest(c, relayFormat, relayInfo.OriginModelName, ""); newAPIError != nil {
+				service.RecordRelayErrorLog(c, channel.Id, newAPIError, relayInfo)
+				return
+			}
 		}
 		service.AppendUsedChannel(c, channel.Id)
 		if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
@@ -249,6 +264,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			return
 		}
 
+		if newAPIError.GetErrorCode() == relay.ReasoningDisabledCode {
+			service.RecordRelayErrorLog(c, channel.Id, newAPIError, relayInfo)
+			return
+		}
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
 

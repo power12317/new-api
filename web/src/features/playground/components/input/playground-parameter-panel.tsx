@@ -22,6 +22,7 @@ import { useTranslation } from 'react-i18next'
 import { PromptInputButton } from '@/components/ai-elements/prompt-input'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import {
   Popover,
   PopoverContent,
@@ -54,6 +55,7 @@ import {
 import type { ParameterEnabled, PlaygroundConfig } from '../../types'
 
 type PlaygroundParameterPanelProps = {
+  efforts?: string[]
   config: PlaygroundConfig
   disabled?: boolean
   onConfigChange: <K extends keyof PlaygroundConfig>(
@@ -73,6 +75,7 @@ type PlaygroundParameterContentProps = PlaygroundParameterPanelProps & {
 
 function PlaygroundParameterContent({
   compact = false,
+  efforts,
   config,
   disabled,
   onConfigChange,
@@ -101,6 +104,30 @@ function PlaygroundParameterContent({
         compact ? 'px-4 pb-4' : 'p-1'
       )}
     >
+      {efforts?.length ? (
+        <div className='grid gap-2 rounded-lg border p-3'>
+          <span className='text-sm font-medium'>{t('Reasoning Effort')}</span>
+          <NativeSelect
+            className='w-full'
+            aria-label={t('Reasoning Effort')}
+            disabled={disabled}
+            value={config.reasoning_effort ?? ''}
+            onChange={(event) =>
+              onConfigChange(
+                'reasoning_effort',
+                event.target.value || undefined
+              )
+            }
+          >
+            <NativeSelectOption value=''>{t('Default')}</NativeSelectOption>
+            {efforts.map((value) => (
+              <NativeSelectOption key={value} value={value}>
+                {value}
+              </NativeSelectOption>
+            ))}
+          </NativeSelect>
+        </div>
+      ) : null}
       {PLAYGROUND_PARAMETER_CONTROLS.map((control) => {
         const enabled = parameterEnabled[control.key]
         const value = config[control.key]
@@ -198,9 +225,11 @@ function PlaygroundParameterContent({
 export function PlaygroundParameterPanel(props: PlaygroundParameterPanelProps) {
   const { t } = useTranslation()
   const isMobile = useIsMobile()
-  const activeCount = PLAYGROUND_PARAMETER_CONTROLS.filter(
-    (control) => props.parameterEnabled[control.key]
-  ).length
+  const activeCount =
+    Number(Boolean(props.config.reasoning_effort)) +
+    PLAYGROUND_PARAMETER_CONTROLS.filter(
+      (control) => props.parameterEnabled[control.key]
+    ).length
 
   const trigger = (
     <PromptInputButton

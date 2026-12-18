@@ -287,11 +287,26 @@ func enrichModels(models []*model.Model) error {
 	if err != nil {
 		return err
 	}
+	var namesToCheck []string
+	for _, m := range models {
+		if m != nil && m.NameRule == model.NameRuleExact {
+			namesToCheck = append(namesToCheck, m.ModelName)
+		}
+	}
+	policies, err := model.LoadReasoningPolicies(context.Background(), namesToCheck)
+	if err != nil {
+		return err
+	}
 	for _, metadata := range models {
 		if metadata == nil {
 			continue
 		}
 		metadata.HasMetadata = metadata.Id > 0
+		if metadata.NameRule == model.NameRuleExact {
+			levels := policies[metadata.ModelName]
+			metadata.DisabledEfforts = levels.Disabled
+			metadata.AllowedEfforts = levels.Allowed()
+		}
 		channelIDs := make(map[int]struct{})
 		for name, ids := range configured {
 			if metadata.MatchesName(name) {

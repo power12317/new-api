@@ -46,7 +46,18 @@ export interface ModelChannelConnection {
  */
 export type ModelSquareState = 'visible' | 'unavailable' | 'hidden' | 'partial'
 
+export interface ModelReasoning {
+  model_name: string
+  supported_efforts: string[]
+  disabled_efforts: string[]
+  allowed_efforts: string[]
+  default_effort?: string
+  custom: boolean
+}
+
 export interface Model {
+  disabled_efforts?: string[]
+  allowed_efforts?: string[]
   square_state?: ModelSquareState
   has_metadata?: boolean
   configured_channel_count?: number

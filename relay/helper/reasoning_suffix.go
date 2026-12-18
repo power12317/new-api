@@ -159,6 +159,16 @@ func ModelModifierEffort(modelName string) string {
 	return string(reasoning.EffectiveEffort(parsed.intent))
 }
 
+// ExplicitModelModifierEffort leaves automatic thinking and token budgets
+// unclassified. Their estimated effort is useful for logs, not access checks.
+func ExplicitModelModifierEffort(modelName string) string {
+	parsed, err := parseRequestModelName(modelName, (&relaycommon.RelayInfo{}).ConvOptions())
+	if err != nil {
+		return ""
+	}
+	return string(parsed.intent.Effort)
+}
+
 func parseRequestModelName(name string, opts *convmeta.Options) (parsedModelModifiers, error) {
 	if opts.ShouldPreserveThinkingSuffix(name) {
 		return parsedModelModifiers{base: name}, nil

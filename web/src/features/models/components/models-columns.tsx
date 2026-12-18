@@ -36,7 +36,7 @@ import {
 } from '@/features/model-pricing/api'
 import { modelPricingDisplay } from '@/features/model-pricing/pricing'
 import { ModelPriceCell } from '@/features/pricing/components/model-price-cell'
-import { formatTimestampToDate } from '@/lib/format'
+import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { getLobeIcon } from '@/lib/lobe-icon'
 
 import { getNameRuleConfig } from '../constants'
@@ -133,6 +133,33 @@ export function useModelsColumns(
                       ? (vendor?.name ?? t('No vendor'))
                       : t('Missing metadata')}
                   </span>
+                  {model.disabled_efforts?.length ? (
+                    <Tooltip>
+                      <TooltipTrigger className='text-warning shrink-0 text-xs'>
+                        {t('Reasoning Effort')} ·{' '}
+                        {model.allowed_efforts?.length
+                          ? `${formatNumber(
+                              model.allowed_efforts.length
+                            )}/${formatNumber(
+                              model.allowed_efforts.length +
+                                model.disabled_efforts.length
+                            )}`
+                          : `${t('Disabled')} ${formatNumber(
+                              model.disabled_efforts.length
+                            )}`}
+                      </TooltipTrigger>
+                      <TooltipContent>
+                        {model.allowed_efforts?.length ? (
+                          <p>
+                            {t('Allowed')} · {model.allowed_efforts.join(', ')}
+                          </p>
+                        ) : null}
+                        <p>
+                          {t('Disabled')} · {model.disabled_efforts.join(', ')}
+                        </p>
+                      </TooltipContent>
+                    </Tooltip>
+                  ) : null}
                   {model.name_rule !== 0 && (
                     <span className='shrink-0'>
                       {rules[model.name_rule as 0 | 1 | 2 | 3]?.label} ·{' '}
