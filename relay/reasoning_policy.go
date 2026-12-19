@@ -26,7 +26,7 @@ type reasoningPolicy struct {
 	levels model.ReasoningLevels
 }
 
-func (p reasoningPolicy) check(c *gin.Context, effort, param string) *types.NewAPIError {
+func (p reasoningPolicy) check(effort, param string) *types.NewAPIError {
 	effort = strings.ToLower(strings.TrimSpace(effort))
 	if effort == "" || !slices.Contains(p.levels.Disabled, effort) {
 		return nil
@@ -36,7 +36,8 @@ func (p reasoningPolicy) check(c *gin.Context, effort, param string) *types.NewA
 	if len(allowed) == 0 {
 		key = i18n.MsgReasoningDisabledUnknown
 	}
-	message := i18n.T(c, key, map[string]any{"Model": p.name, "Effort": effort, "Allowed": strings.Join(allowed, ", ")})
+	// Keep API denials in English like model_disabled and model_channel_disabled.
+	message := i18n.Translate(i18n.LangEn, key, map[string]any{"Model": p.name, "Effort": effort, "Allowed": strings.Join(allowed, ", ")})
 	metadata, err := common.Marshal(map[string]any{"model": p.name, "requested_effort": effort, "allowed_efforts": allowed})
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeJsonMarshalFailed, types.ErrOptionWithSkipRetry())
@@ -63,7 +64,7 @@ func CheckParsedReasoning(c *gin.Context, info *relaycommon.RelayInfo) *types.Ne
 	if req, ok := info.Request.(*dto.GeminiChatRequest); ok && req != nil && req.GenerationConfig.ThinkingConfig != nil {
 		effort = req.GenerationConfig.ThinkingConfig.ThinkingLevel
 	}
-	return value.(reasoningPolicy).check(c, effort, reasoningParam(info.RelayFormat))
+	return value.(reasoningPolicy).check(effort, reasoningParam(info.RelayFormat))
 }
 
 func reasoningParam(format types.RelayFormat) string {
@@ -79,7 +80,7 @@ func reasoningParam(format types.RelayFormat) string {
 	}
 }
 
-func (p reasoningPolicy) checkBody(c *gin.Context, format types.RelayFormat, body []byte) *types.NewAPIError {
+func (p reasoningPolicy) checkBody(format types.RelayFormat, body []byte) *types.NewAPIError {
 	if len(p.levels.Disabled) == 0 {
 		return nil
 	}
@@ -94,7 +95,7 @@ func (p reasoningPolicy) checkBody(c *gin.Context, format types.RelayFormat, bod
 	}
 	for _, path := range paths {
 		if v := ojson.GetBytes(body, path); v.Type == ojson.String {
-			if err := p.check(c, v.String(), path); err != nil {
+			if err := p.check(v.String(), path); err != nil {
 				return err
 			}
 		}
@@ -128,11 +129,11 @@ func CheckReasoningRequest(c *gin.Context, format types.RelayFormat, name string
 		return nil
 	}
 	for _, key := range names {
-		if apiErr := p.check(c, helper.ExplicitModelModifierEffort(key), "model"); apiErr != nil {
+		if apiErr := p.check(helper.ExplicitModelModifierEffort(key), "model"); apiErr != nil {
 			return apiErr
 		}
 	}
-	if apiErr := p.check(c, originalEffort, reasoningParam(format)); apiErr != nil {
+	if apiErr := p.check(originalEffort, reasoningParam(format)); apiErr != nil {
 		return apiErr
 	}
 	storage, err := common.GetBodyStorage(c)
@@ -143,7 +144,7 @@ func CheckReasoningRequest(c *gin.Context, format types.RelayFormat, name string
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
 	}
-	return p.checkBody(c, format, data)
+	return p.checkBody(format, data)
 }
 
 // Check the serialized request after conversion, overrides and finalization.
@@ -170,10 +171,10 @@ func checkOutboundReasoning(c *gin.Context, info *relaycommon.RelayInfo, body []
 	if len(p.levels.Disabled) == 0 {
 		return nil
 	}
-	if err := p.check(c, helper.ExplicitModelModifierEffort(target), "model"); err != nil {
+	if err := p.check(helper.ExplicitModelModifierEffort(target), "model"); err != nil {
 		return err
 	}
-	return p.checkBody(c, info.GetFinalRequestRelayFormat(), body)
+	return p.checkBody(info.GetFinalRequestRelayFormat(), body)
 }
 
 func checkPassthroughReasoning(c *gin.Context, info *relaycommon.RelayInfo, storage common.BodyStorage) *types.NewAPIError {

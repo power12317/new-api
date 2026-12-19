@@ -1586,6 +1586,7 @@ func TestReasoningRequestProtocols(t *testing.T) {
 	} {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest("POST", "/", strings.NewReader(tc.body))
+		common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{Language: "zhTW"})
 		c.Set("model_mapping", `{"alias":"intermediate","intermediate":"gpt-6-luna"}`)
 		denial := relay.CheckReasoningRequest(c, tc.format, tc.name, "")
 		common.CleanupBodyStorage(c)
@@ -1598,7 +1599,8 @@ func TestReasoningRequestProtocols(t *testing.T) {
 		assert.True(t, types.IsSkipRetryError(denial))
 		wire := denial.ToOpenAIError()
 		assert.Equal(t, "model_reasoning_effort_disabled", wire.Code)
-		assert.Contains(t, wire.Message, "low, medium, high")
+		assert.Contains(t, wire.Message, "Reasoning effort '")
+		assert.Contains(t, wire.Message, "Available reasoning efforts: low, medium, high.")
 		var meta struct {
 			Allowed []string `json:"allowed_efforts"`
 		}
@@ -1679,6 +1681,7 @@ func TestReasoningHTTPAndLockedSocket(t *testing.T) {
 		require.NoError(t, err)
 		req.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept-Language", "zh-CN")
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
 		data, err := io.ReadAll(resp.Body)
@@ -1691,6 +1694,7 @@ func TestReasoningHTTPAndLockedSocket(t *testing.T) {
 		}
 		assert.Equal(t, 403, resp.StatusCode, "%s %s", mode, data)
 		assert.Contains(t, string(data), "model_reasoning_effort_disabled")
+		assert.Contains(t, string(data), "Reasoning effort 'high' has been disabled for model 'ws-billing'. Available reasoning efforts: low.")
 	}
 	fixture.closeAndWait(t)
 	assert.Equal(t, int32(2), upstream.Load())
