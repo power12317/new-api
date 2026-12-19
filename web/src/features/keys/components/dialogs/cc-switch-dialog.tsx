@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
+import { Check, Copy } from 'lucide-react'
 import { useState, useEffect, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -27,6 +28,7 @@ import { Combobox } from '@/components/ui/combobox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
+import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { getUserModels } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
@@ -134,15 +136,27 @@ export function CCSwitchDialog(props: Props) {
     setModels({})
   }
 
-  const handleSubmit = () => {
-    if (!models.model) {
+  const { copiedText, copyToClipboard } = useCopyToClipboard({
+    successMessage: t(
+      'CC Switch link copied. You can open it on another device.'
+    ),
+    errorMessage: t('Copy failed. Check your browser clipboard permissions.'),
+  })
+  const key = props.tokenKey.startsWith('sk-')
+    ? props.tokenKey
+    : `sk-${props.tokenKey}`
+  const url = models.model ? buildCCSwitchURL(app, name, models, key) : ''
+  const copied = copiedText === url
+
+  const handleImport = (action: 'copy' | 'open') => {
+    if (!url) {
       toast.warning(t('Please select a primary model'))
       return
     }
-    const key = props.tokenKey.startsWith('sk-')
-      ? props.tokenKey
-      : `sk-${props.tokenKey}`
-    const url = buildCCSwitchURL(app, name, models, key)
+    if (action === 'copy') {
+      void copyToClipboard(url)
+      return
+    }
     window.open(url, '_blank')
     props.onOpenChange(false)
   }
@@ -152,7 +166,8 @@ export function CCSwitchDialog(props: Props) {
       open={props.open}
       onOpenChange={props.onOpenChange}
       title={t('Import to CC Switch')}
-      contentClassName='sm:max-w-md'
+      contentClassName='sm:max-w-lg'
+      footerClassName='flex-col sm:flex-wrap'
       contentHeight='auto'
       bodyClassName='space-y-4'
       footer={
@@ -160,7 +175,13 @@ export function CCSwitchDialog(props: Props) {
           <Button variant='outline' onClick={() => props.onOpenChange(false)}>
             {t('Cancel')}
           </Button>
-          <Button onClick={handleSubmit}>{t('Open CC Switch')}</Button>
+          <Button variant='outline' onClick={() => handleImport('copy')}>
+            {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
+            {copied ? t('Copied') : t('Copy Link')}
+          </Button>
+          <Button onClick={() => handleImport('open')}>
+            {t('Open CC Switch')}
+          </Button>
         </>
       }
     >
@@ -216,6 +237,11 @@ export function CCSwitchDialog(props: Props) {
             />
           </div>
         ))}
+        <p className='text-muted-foreground text-sm'>
+          {t(
+            'The import link contains your API key. Only share it with trusted devices.'
+          )}
+        </p>
       </div>
     </Dialog>
   )

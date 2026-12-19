@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { CCSwitchDialog } from '../cc-switch-dialog'
@@ -32,6 +33,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.restoreAllMocks()
   queryClient.clear()
 })
 
@@ -40,11 +42,13 @@ function renderDialog(models = ['gpt-5.4', 'claude-sonnet-4-6']) {
     success: true,
     data: models,
   })
+  const onOpenChange = vi.fn()
   render(
     <QueryClientProvider client={queryClient}>
-      <CCSwitchDialog open onOpenChange={vi.fn()} tokenKey='test-only' />
+      <CCSwitchDialog open onOpenChange={onOpenChange} tokenKey='test-only' />
     </QueryClientProvider>
   )
+  return onOpenChange
 }
 
 describe('CC Switch model selection', () => {
@@ -123,5 +127,93 @@ describe('CC Switch model selection', () => {
 
     expect(input).toHaveValue('Development')
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
+  })
+})
+
+describe('CC Switch import link', () => {
+  it('keeps the copy action between cancel and open when the footer stacks or wraps', () => {
+    renderDialog()
+    const actions = screen.getAllByRole('button', {
+      name: /^(Cancel|Copy Link|Open CC Switch)$/,
+    })
+    expect(actions.map((button) => button.textContent)).toEqual([
+      'Cancel',
+      'Copy Link',
+      'Open CC Switch',
+    ])
+    expect(actions[1].closest('[data-slot="dialog-footer"]')).toHaveClass(
+      'flex-col',
+      'sm:flex-row',
+      'sm:flex-wrap'
+    )
+  })
+
+  it.each(['Claude', 'Codex', 'Gemini'])(
+    'copies the current %s configuration without opening or closing anything',
+    async (app) => {
+      const onOpenChange = renderDialog()
+      const user = userEvent.setup()
+      const open = vi.spyOn(window, 'open').mockReturnValue(null)
+      await user.click(screen.getByRole('radio', { name: app }))
+      await user.click(screen.getByRole('combobox', { name: 'Primary Model' }))
+      await user.click(await screen.findByRole('option', { name: 'gpt-5.4' }))
+      const copy = screen.getByRole('button', { name: 'Copy Link' })
+      await user.click(copy)
+      expect(
+        await screen.findByRole('button', { name: 'Copied' })
+      ).toBeVisible()
+      const first = new URL(await navigator.clipboard.readText())
+      expect(first.protocol).toBe('ccswitch:')
+      expect(first.host).toBe('v1')
+      expect(first.pathname).toBe('/import')
+      expect(first.searchParams.get('app')).toBe(app.toLowerCase())
+      expect(first.searchParams.get('apiKey')).toBe('sk-test-only')
+      expect(first.searchParams.get('model')).toBe('gpt-5.4')
+      expect(first.searchParams.get('endpoint')).toBe(
+        window.location.origin + (app === 'Codex' ? '/v1' : '')
+      )
+      const name = screen.getByRole('textbox', { name: 'Name' })
+      await user.clear(name)
+      await user.type(name, 'Dev & Test')
+      expect(copy).toHaveAccessibleName('Copy Link')
+      await user.click(copy)
+      const link = await navigator.clipboard.readText()
+      expect(new URL(link).searchParams.get('name')).toBe('Dev & Test')
+      expect(open).not.toHaveBeenCalled()
+      expect(onOpenChange).not.toHaveBeenCalled()
+      await user.click(screen.getByRole('button', { name: 'Open CC Switch' }))
+      expect(open).toHaveBeenCalledWith(link, '_blank')
+      expect(onOpenChange).toHaveBeenCalledWith(false)
+    }
+  )
+
+  it('keeps the clipboard unchanged when the primary model is missing', async () => {
+    renderDialog()
+    const user = userEvent.setup()
+    const warning = vi.spyOn(toast, 'warning')
+    await navigator.clipboard.writeText('previous')
+    await user.click(screen.getByRole('button', { name: 'Copy Link' }))
+    expect(warning).toHaveBeenCalledWith('Please select a primary model')
+    expect(await navigator.clipboard.readText()).toBe('previous')
+  })
+
+  it('reports clipboard failure without launching CC Switch', async () => {
+    const onOpenChange = renderDialog()
+    const user = userEvent.setup()
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    const error = vi.spyOn(toast, 'error')
+    vi.spyOn(navigator.clipboard, 'writeText').mockRejectedValue(
+      new Error('denied')
+    )
+    await user.click(screen.getByRole('combobox', { name: 'Primary Model' }))
+    await user.click(await screen.findByRole('option', { name: 'gpt-5.4' }))
+    await user.click(screen.getByRole('button', { name: 'Copy Link' }))
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith(
+        'Copy failed. Check your browser clipboard permissions.'
+      )
+    )
+    expect(open).not.toHaveBeenCalled()
+    expect(onOpenChange).not.toHaveBeenCalled()
   })
 })
