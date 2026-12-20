@@ -73,6 +73,13 @@ func SetRelayRouter(router *gin.Engine) {
 	relayV1Router.Use(middleware.SystemPerformanceCheck())
 	relayV1Router.Use(middleware.TokenAuth())
 	{
+		relayV1Router.POST("/files", controller.UploadVideoFile)
+		relayV1Router.GET("/files", controller.ListVideoFiles)
+		// Match only our file IDs. /files/retrieve belongs to the Hailuo plugin.
+		relayV1Router.GET("/files/file-:id", controller.GetVideoFile)
+		relayV1Router.GET("/files/file-:id/content", controller.GetVideoContent)
+		relayV1Router.DELETE("/files/:id", controller.DeleteVideoFile)
+
 		// Responses WebSocket route. Channel selection happens after the first
 		// response.create event; each event runs the ordinary request limiter.
 		relayV1Router.GET("/responses", controller.ResponsesWebSocket)
@@ -107,7 +114,7 @@ func SetRelayRouter(router *gin.Engine) {
 		})
 
 		// response related routes
-		httpRouter.POST("/responses/compact", func(c *gin.Context) {
+		httpRouter.POST("/responses/compact", middleware.PlanResponsesVideo, func(c *gin.Context) {
 			controller.Relay(c, types.RelayFormatOpenAIResponsesCompaction)
 		})
 
@@ -167,10 +174,6 @@ func SetRelayRouter(router *gin.Engine) {
 
 		// not implemented
 		httpRouter.POST("/images/variations", controller.RelayNotImplemented)
-		httpRouter.GET("/files", controller.RelayNotImplemented)
-		httpRouter.POST("/files", controller.RelayNotImplemented)
-		httpRouter.DELETE("/files/:id", controller.RelayNotImplemented)
-		httpRouter.GET("/files/:id/content", controller.RelayNotImplemented)
 		httpRouter.POST("/fine-tunes", controller.RelayNotImplemented)
 		httpRouter.GET("/fine-tunes", controller.RelayNotImplemented)
 		httpRouter.GET("/fine-tunes/:id", controller.RelayNotImplemented)

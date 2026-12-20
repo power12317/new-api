@@ -328,14 +328,16 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 			ticker.Reset(streamingTimeout)
 			data := scanner.Text()
-			logger.LogDebug(c, "stream scanner data: %s", data)
+			if !service.IsVideoRequest(c) {
+				logger.LogDebug(c, "stream scanner data: %s", data)
+			}
 
 			data, hasDataPrefix := strings.CutPrefix(data, "data:")
 			data = strings.TrimSpace(data)
 			if !hasDataPrefix && data != "[DONE]" {
 				field, _, _ := strings.Cut(data, ":")
 				sseField := field == "" || field == "event" || field == "id" || field == "retry"
-				if info.ReceivedResponseCount == receivedBefore && !sseField && nonEventText.Len() < maxNonEventText {
+				if info.ReceivedResponseCount == receivedBefore && !sseField && nonEventText.Len() < maxNonEventText && !service.IsVideoRequest(c) {
 					if nonEventText.Len() > 0 {
 						nonEventText.WriteByte('\n')
 					}

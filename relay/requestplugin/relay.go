@@ -595,6 +595,9 @@ type DryRunInput struct {
 	// Reply, when set, is an answer text the reply checks run on, as on a
 	// non-stream answer in Format.
 	Reply *string
+	// SavedInstances limits the plan to an authorized selection, preserving
+	// enabled flags and scope. Nil uses all saved instances. An empty slice runs none.
+	SavedInstances []request_plugin_setting.Instance
 	// Instance, when set, is the only instance that runs, on every request,
 	// instead of the saved ones: an editor tries its settings before saving.
 	Instance *request_plugin_setting.Instance
@@ -641,12 +644,17 @@ func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
 	if input.Reply != nil {
 		result.Reply, _ = common.Marshal(DryRunReply{Text: *input.Reply})
 	}
-	plan := NewPlan()
-	if input.Instance != nil {
+	var plan *Plan
+	switch {
+	case input.Instance != nil:
 		instance := *input.Instance
 		// An unsaved instance runs on every model and channel.
 		instance.Enabled, instance.Global, instance.Models, instance.PluginScope = true, true, nil, nil
 		plan = newPlanOf([]request_plugin_setting.Instance{instance})
+	case input.SavedInstances != nil:
+		plan = newPlanOf(input.SavedInstances)
+	default:
+		plan = NewPlan()
 	}
 	if plan == nil {
 		return result

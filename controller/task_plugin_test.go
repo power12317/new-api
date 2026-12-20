@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -2473,8 +2474,16 @@ func TestSensitiveWordPermissionsUseTheExistingPluginInterface(t *testing.T) {
 	// editor sends the same four-field config when its optional message is empty.
 	require.NoError(t, db.Where(&model.Option{Key: request_plugin_setting.InstancesOption}).Delete(&model.Option{}).Error)
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: "[]"}))
-	body := `{"instances":[{"id":"","name":"Request filter","plugin":"request-filter","enabled":true,"global":true,"groups":[],"models":[],"config":{"rules":[],"keywords":"first","keywordsCaseSensitive":false,"replies":false}}]}`
-	created := call(http.MethodPut, "/api/request_plugin/instances", body)
+	const firstDraft = `{"id":"","name":"Request filter","plugin":"request-filter","enabled":true,"global":true,"groups":[],"models":[],"config":{"rules":[],"keywords":"first","keywordsCaseSensitive":false,"replies":false}}`
+	tried := call(http.MethodPost, "/api/request_plugin/dry_run", `{"format":"openai","model":"gpt-test","body":{"messages":[{"role":"user","content":"first"}]},"instance":`+firstDraft+`}`)
+	require.Equal(t, http.StatusOK, tried.Code, tried.Body.String())
+	assert.Equal(t, "request_filtered", gjson.GetBytes(tried.Body.Bytes(), "data.rejected.code").String())
+	assert.Empty(t, request_plugin_setting.GetInstances())
+	var count int64
+	require.NoError(t, db.Model(&model.Option{}).Where(&model.Option{Key: request_plugin_setting.InstancesOption}).Count(&count).Error)
+	assert.Zero(t, count)
+
+	created := call(http.MethodPut, "/api/request_plugin/instances", `{"instances":[`+firstDraft+`]}`)
 	assert.Equal(t, http.StatusOK, created.Code, created.Body.String())
 	assert.Contains(t, created.Body.String(), `"success":true`)
 	require.NoError(t, db.Where(&model.Option{Key: request_plugin_setting.InstancesOption}).First(&saved).Error)
@@ -2483,4 +2492,121 @@ func TestSensitiveWordPermissionsUseTheExistingPluginInterface(t *testing.T) {
 	assert.True(t, gjson.Get(saved.Value, "0.config.message").Exists())
 	options := call(http.MethodGet, "/api/option/", "")
 	assert.NotContains(t, options.Body.String(), "private-provider-key")
+}
+
+func TestSensitiveWordDryRunPermissions(t *testing.T) {
+	setupTaskPluginControllerTest(t)
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(previous)}))
+	})
+	bindings := `{"request_plugins":["rp_private","rp_words"]}`
+	channel := model.Channel{Type: 1, Setting: &bindings}
+	require.NoError(t, model.DB.Create(&channel).Error)
+
+	// The unmarked filter is Root's, even though it uses the same plugin.
+	private := request_plugin_setting.Instance{
+		ID: "rp_private", Name: "Private", Plugin: "request-filter", Enabled: true, Global: true,
+		Groups: []string{}, Models: []string{},
+		Config: []byte(`{"rules":[],"keywords":"private","replies":true,"message":"Root only"}`),
+	}
+	scoped := request_plugin_setting.Instance{
+		ID: "rp_words", Name: "Words", Plugin: "request-filter", SensitiveWords: true, Enabled: true,
+		Groups: []string{"vip"}, Models: []string{"gpt"},
+		Config: []byte(`{"rules":[],"keywords":"saved","keywordsCaseSensitive":false,"replies":false,"message":""}`),
+	}
+	disabled := scoped
+	disabled.Enabled = false
+	draft := disabled
+	draft.SensitiveWords = false // The editor does not send the server's marker.
+	draft.Config = []byte(`{"rules":[],"keywords":"draft","keywordsCaseSensitive":false,"replies":false}`)
+	first := request_plugin_setting.Instance{Name: "Words", Plugin: "request-filter", Global: true, Config: draft.Config}
+	forged := first
+	forged.ID, forged.SensitiveWords = private.ID, true
+	otherPlugin := first
+	otherPlugin.Plugin = "content-moderation"
+	changedConfig := draft
+	changedConfig.Config = []byte(`{"rules":[],"keywords":"draft","replies":true}`)
+	firstWithReplies := first
+	firstWithReplies.Config = changedConfig.Config
+
+	for _, tc := range []struct {
+		name      string
+		saved     *request_plugin_setting.Instance
+		instance  *request_plugin_setting.Instance
+		role      int
+		model     string
+		group     string
+		channelID int
+		forbidden bool
+		reject    bool
+	}{
+		{name: "no permitted instances"},
+		{name: "first draft alongside private filter", instance: &first, reject: true},
+		{name: "disabled", saved: &disabled, group: "vip", channelID: channel.Id},
+		{name: "different group", saved: &scoped, group: "default"},
+		{name: "different model", saved: &scoped, group: "vip", model: "other", channelID: channel.Id},
+		{name: "matching group", saved: &scoped, group: "vip", reject: true},
+		{name: "bound channel", saved: &scoped, channelID: channel.Id, reject: true},
+		{name: "editor ignores enabled and scope", saved: &disabled, instance: &draft, model: "other", reject: true},
+		{name: "private id", instance: &forged, forbidden: true},
+		{name: "other plugin", instance: &otherPlugin, forbidden: true},
+		{name: "first draft with reply checks", instance: &firstWithReplies, forbidden: true},
+		{name: "protected field", saved: &disabled, instance: &changedConfig, forbidden: true},
+		{name: "ordinary user", role: common.RoleCommonUser, instance: &first, forbidden: true},
+		{name: "root still runs private filter", role: common.RoleRootUser, saved: &disabled, reject: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			instances := []request_plugin_setting.Instance{private}
+			if tc.saved != nil {
+				instances = append(instances, *tc.saved)
+			}
+			encoded, err := common.Marshal(instances)
+			require.NoError(t, err)
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(encoded)}))
+			request := gin.H{
+				"format": "openai", "model": cmp.Or(tc.model, "gpt"), "group": tc.group, "channel_id": tc.channelID, "reply": "private",
+			}
+			content := "private saved"
+			if tc.instance != nil {
+				request["instance"] = tc.instance
+				content = "private draft"
+			}
+			request["body"] = gin.H{"messages": []gin.H{{"role": "user", "content": content}}}
+			body, err := common.Marshal(request)
+			require.NoError(t, err)
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/request_plugin/dry_run", bytes.NewReader(body))
+			role := cmp.Or(tc.role, common.RoleAdminUser)
+			c.Set("role", role)
+			DryRunRequestPlugins(c)
+			assert.Equal(t, instances, request_plugin_setting.GetInstances())
+			response := recorder.Body.String()
+			if role != common.RoleRootUser {
+				assert.NotContains(t, response, private.ID)
+				assert.NotContains(t, response, "Root only")
+			}
+			if tc.forbidden {
+				assert.Equal(t, http.StatusForbidden, recorder.Code, response)
+				return
+			}
+			require.Equal(t, http.StatusOK, recorder.Code, response)
+			require.True(t, gjson.Get(response, "success").Bool(), response)
+			data := gjson.Get(response, "data")
+			if !tc.reject {
+				assert.JSONEq(t, "[]", data.Get("steps").Raw)
+				assert.JSONEq(t, "[]", data.Get("record").Raw)
+				assert.JSONEq(t, `{"text":"private","stopped":null}`, data.Get("reply").Raw)
+				return
+			}
+			assert.Equal(t, "request_filtered", data.Get("rejected.code").Str)
+			if role == common.RoleRootUser {
+				assert.Equal(t, private.ID, data.Get("rejected.instance").Str)
+			} else if tc.saved != nil {
+				assert.Equal(t, scoped.ID, data.Get("rejected.instance").Str)
+			}
+		})
+	}
 }

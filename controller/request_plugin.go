@@ -244,35 +244,34 @@ func DryRunRequestPlugins(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
+	var savedInstances []request_plugin_setting.Instance
 	if c.GetInt("role") < common.RoleRootUser {
 		if c.GetInt("role") < common.RoleAdminUser {
 			common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Invalid parameters"))
 			return
 		}
-		saved := request_plugin_setting.GetInstances()
-		submitted := append([]request_plugin_setting.Instance(nil), saved...)
-		selected := -1
-		for i, instance := range saved {
+		// An empty selection must run nothing, even when Root has other
+		// instances. Only explicit editor drafts override enabled and scope.
+		savedInstances = []request_plugin_setting.Instance{}
+		for _, instance := range request_plugin_setting.GetInstances() {
 			if instance.SensitiveWords && instance.Plugin == "request-filter" {
-				selected = i
-				if request.Instance != nil {
-					submitted[i] = *request.Instance
-				}
-			} else {
-				submitted[i].Config = nil
+				savedInstances = append(savedInstances, instance)
 			}
 		}
-		if selected < 0 {
-			common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Invalid parameters"))
-			return
+		if request.Instance != nil {
+			// A new draft has no ID. Never treat an edit of a private or
+			// deleted instance as the first sensitive word filter.
+			if len(savedInstances) == 0 && request.Instance.ID != "" {
+				common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Invalid parameters"))
+				return
+			}
+			allowed, err := authorizeAdministratorRequestPlugins([]request_plugin_setting.Instance{*request.Instance}, savedInstances)
+			if err != nil {
+				common.ApiErrorStatus(c, http.StatusForbidden, err)
+				return
+			}
+			request.Instance = &allowed[0]
 		}
-		allowed, err := authorizeAdministratorRequestPlugins(submitted, saved)
-		if err != nil {
-			common.ApiErrorStatus(c, http.StatusForbidden, err)
-			return
-		}
-		instance := allowed[selected]
-		request.Instance = &instance
 	}
 	var body map[string]any
 	if request.Format == "" || request.Model == "" || common.Unmarshal(request.Body, &body) != nil || body == nil {
@@ -292,6 +291,7 @@ func DryRunRequestPlugins(c *gin.Context) {
 		ModifierEffort: helper.ModelModifierEffort(request.Model),
 		User:           jsplugin.TransformUser{ID: c.GetInt("id"), Username: c.GetString("username")},
 		Reply:          request.Reply,
+		SavedInstances: savedInstances,
 	}
 	if request.Instance != nil {
 		instance := *request.Instance

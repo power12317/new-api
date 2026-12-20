@@ -2,9 +2,11 @@ package relay
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -64,7 +66,23 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 		httpResp = resp.(*http.Response)
 
 		if httpResp.StatusCode != http.StatusOK {
-			newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
+			if service.HasHostedVideo(c) {
+				defer httpResp.Body.Close()
+				newAPIError = types.NewErrorWithStatusCode(fmt.Errorf("video inference failed"), types.ErrorCodeBadResponseStatusCode, httpResp.StatusCode, types.ErrOptionWithSkipRetry())
+				// A missing upstream history proof requires a client replay.
+				// Preserve its structured conflict and never retry on another key.
+				if httpResp.StatusCode == http.StatusConflict {
+					raw, readErr := io.ReadAll(io.LimitReader(httpResp.Body, 64<<10))
+					var upstream dto.GeneralErrorResponse
+					if readErr == nil && common.Unmarshal(service.VideoResponse(c, raw), &upstream) == nil {
+						if detail := upstream.TryToOpenAIError(); detail != nil {
+							return types.WithOpenAIError(*detail, http.StatusConflict, types.ErrOptionWithSkipRetry())
+						}
+					}
+				}
+			} else {
+				newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
+			}
 			// reset status code 重置状态码
 			service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 			return newAPIError

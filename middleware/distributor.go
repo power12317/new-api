@@ -31,6 +31,22 @@ type ModelRequest struct {
 	Group string `json:"group,omitempty"`
 }
 
+func PlanResponsesVideo(c *gin.Context) {
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		abortWithOpenAiMessage(c, invalidRequestStatus(err), "Failed to read Responses request")
+		return
+	}
+	body, err := storage.Bytes()
+	if err != nil {
+		abortWithOpenAiMessage(c, http.StatusBadRequest, "Failed to read Responses request")
+		return
+	}
+	if apiErr := service.PlanVideoRequest(c, body); apiErr != nil {
+		abortWithOpenAiMessage(c, apiErr.StatusCode, apiErr.Error(), apiErr.GetErrorCode())
+	}
+}
+
 func Distribute() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		defer service.ReleaseChannelAffinitySelection(c)
@@ -730,7 +746,7 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 	common.SetContextKey(c, constant.ContextKeyChannelModelMapping, channel.GetModelMapping())
 	common.SetContextKey(c, constant.ContextKeyChannelStatusCodeMapping, channel.GetStatusCodeMapping())
 
-	key, index, newAPIError := channel.GetNextEnabledKey()
+	key, index, newAPIError := service.SelectRelayKey(c, channel)
 	if newAPIError != nil {
 		return newAPIError
 	}

@@ -489,6 +489,45 @@ func signUpstreamRequest(adaptor any, c *gin.Context, info *common.RelayInfo, me
 	return nil
 }
 
+// VideoFilesTarget uses the same native Responses route and effective account
+// headers as inference. Only the selected credential and account selectors
+// are sent to Files, never the downstream's multipart or passthrough headers.
+func VideoFilesTarget(a Adaptor, c *gin.Context, info *common.RelayInfo) (string, http.Header, error) {
+	switch info.ApiType {
+	case appconstant.APITypeOpenAI, appconstant.APITypeNewAPI, appconstant.APITypeSub2API, appconstant.APITypeOpenRouter, appconstant.APITypeXinference:
+	case appconstant.APITypeAdvancedCustom:
+		route, ok := info.ChannelOtherSettings.AdvancedCustom.MatchPathForModel(common2.NormalizeRelayPath(c.Request.URL.Path), info.OriginModelName)
+		if !ok || !route.IsNative() {
+			return "", nil, errors.New("video requires native Responses")
+		}
+	default:
+		return "", nil, errors.New("video requires native OpenAI Files and Responses")
+	}
+	raw, err := a.GetRequestURL(info)
+	if err != nil {
+		return "", nil, err
+	}
+	req, err := http.NewRequest(c.Request.Method, raw, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	if requestPassThroughEnabled(info) {
+		err = preparePassThroughRequest(req, c, info)
+	} else if err = a.SetupRequestHeader(c, &req.Header, info); err == nil {
+		err = ApplyHeaderOverride(info, c, req)
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	target := req.URL
+	prefix, ok := strings.CutSuffix(strings.TrimSuffix(target.Path, "/compact"), "/responses")
+	if !ok || target.User != nil || target.Host == "" || req.Host != target.Host || (target.Scheme != "http" && target.Scheme != "https") {
+		return "", nil, errors.New("invalid video endpoint")
+	}
+	target.Path, target.RawPath, target.RawQuery, target.Fragment = prefix+"/files", "", "", ""
+	return target.String(), req.Header, nil
+}
+
 func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody io.Reader) (*http.Response, error) {
 	fullRequestURL, err := a.GetRequestURL(info)
 	if err != nil {
@@ -498,6 +537,9 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	req, err := http.NewRequest(c.Request.Method, fullRequestURL, requestBody)
 	if err != nil {
 		return nil, fmt.Errorf("new request failed: %w", err)
+	}
+	if service.IsVideoRequest(c) {
+		req = req.WithContext(c.Request.Context())
 	}
 	ApplyUpstreamBodyMetadata(req, requestBody)
 	if requestPassThroughEnabled(info) {
@@ -513,6 +555,11 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 		if err = ApplyHeaderOverride(info, c, req); err != nil {
 			return nil, err
 		}
+	}
+	// The Responses parser needs decoded JSON/SSE. A copied client encoding
+	// would disable net/http's transparent decompression in passthrough mode.
+	if service.IsVideoRequest(c) {
+		req.Header.Set("Accept-Encoding", "identity")
 	}
 	// Negotiate CPA metadata only for text inference, after request construction.
 	// Explicit overrides (including an empty value) and pass-through values win.
@@ -737,6 +784,13 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 	if resp == nil {
 		return nil, errors.New("resp is nil")
+	}
+	if service.HasHostedVideo(c) {
+		for name, values := range resp.Header {
+			for i, value := range values {
+				resp.Header[name][i] = string(service.VideoResponse(c, []byte(value)))
+			}
+		}
 	}
 	info.RecordUpstreamResponse(resp)
 	if common2.DebugEnabled {

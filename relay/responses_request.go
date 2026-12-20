@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 )
@@ -61,6 +63,13 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		if apiErr := requestplugin.PassThrough(c, info, storage); apiErr != nil {
 			return nil, nil, nil, apiErr
 		}
+		if service.HasHostedVideo(c) {
+			raw, err := storage.Bytes()
+			if err != nil {
+				return nil, nil, nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
+			}
+			return responsesOutboundBody(c, info, adaptor, raw)
+		}
 		body := common.NewReplayableBodyReader(storage)
 		return adaptor, body, io.NopCloser(body), nil
 	}
@@ -102,7 +111,32 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		return nil, nil, nil, apiErr
 	}
 
-	logger.LogDebug(c, "requestBody: %s", jsonData)
+	return responsesOutboundBody(c, info, adaptor, jsonData)
+}
+
+const videoUploadContextKey = "responses_video_upload_context"
+
+func responsesOutboundBody(c *gin.Context, info *relaycommon.RelayInfo, adaptor relaychannel.Adaptor, jsonData []byte) (relaychannel.Adaptor, common.ReplayableBody, io.Closer, *types.NewAPIError) {
+	if apiErr := service.PlanVideoRequest(c, jsonData); apiErr != nil {
+		return nil, nil, nil, apiErr
+	}
+	if service.HasHostedVideo(c) {
+		endpoint, header, err := relaychannel.VideoFilesTarget(adaptor, c, info)
+		if err != nil {
+			return nil, nil, nil, types.NewErrorWithStatusCode(fmt.Errorf("video requires compatible Files and Responses endpoints"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+		ctx := c.Request.Context()
+		if value, ok := c.Get(videoUploadContextKey); ok {
+			ctx = value.(context.Context)
+		}
+		patched, apiErr := service.BindVideoRequest(ctx, c, info, endpoint, header, jsonData)
+		if apiErr != nil {
+			return nil, nil, nil, apiErr
+		}
+		jsonData = patched
+	} else if !service.IsVideoRequest(c) {
+		logger.LogDebug(c, "requestBody: %s", jsonData)
+	}
 	body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 	if err != nil {
 		return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())

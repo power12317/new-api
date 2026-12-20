@@ -14,6 +14,7 @@ var filterEvalOrder = []dto.ChannelFilterKind{
 	dto.FilterTaskPluginEndpoint,
 	dto.FilterTaskPluginIdentity,
 	dto.FilterResponsesWebSocket,
+	dto.FilterHostedVideo,
 	dto.FilterModelChannelState,
 }
 
@@ -95,6 +96,20 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 	switch filter.Kind {
 	case dto.FilterModelChannelState:
 		return ch.Status == common.ChannelStatusEnabled && !slices.Contains(filter.DisabledChannelIDs, ch.Id)
+	case dto.FilterHostedVideo:
+		if filter.VideoChannelID != 0 && ch.Id != filter.VideoChannelID {
+			return false
+		}
+		apiType, _ := common.ChannelType2APIType(ch.Type)
+		switch apiType {
+		case constant.APITypeOpenAI, constant.APITypeNewAPI, constant.APITypeSub2API, constant.APITypeOpenRouter, constant.APITypeXinference:
+			return true
+		case constant.APITypeAdvancedCustom:
+			route, ok := ch.GetOtherSettings().AdvancedCustom.MatchPathForModel(filter.RequestPath, modelName)
+			return ok && route.IsNative()
+		default:
+			return false
+		}
 	case dto.FilterRequestPath:
 		if filter.RequestPath == "" {
 			return true

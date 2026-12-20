@@ -86,10 +86,13 @@ type responsesWSControl struct {
 // Only the request worker reads or changes billing state. Socket readers pass
 // bounded messages to it; cancellation never performs an independent refund.
 type responsesWSCallState struct {
-	inbox    chan responsesWSMessage
-	controls chan responsesWSControl
-	done     chan struct{}
-	terminal *responsesWSMessage
+	uploadCtx    context.Context
+	cancelUpload context.CancelFunc
+	streamID     string
+	inbox        chan responsesWSMessage
+	controls     chan responsesWSControl
+	done         chan struct{}
+	terminal     *responsesWSMessage
 	// A nonzero closeCode ends the connection after this request.
 	closeCode   int
 	closeReason string
@@ -169,6 +172,9 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
 			}
 			select {
 			case state.controls <- responsesWSControl{body: message, eventID: envelope.EventID, streamID: streamID}:
+				if (streamID == "" || streamID == state.streamID) && gjson.GetBytes(message, "response_id").String() == "" {
+					state.cancelUpload()
+				}
 			case <-state.done:
 			case <-s.ctx.Done():
 				return nil
@@ -178,7 +184,10 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
 			continue
 		}
 		state := &responsesWSCallState{inbox: make(chan responsesWSMessage), controls: make(chan responsesWSControl, 1), done: make(chan struct{})}
+		state.uploadCtx, state.cancelUpload = context.WithCancel(s.ctx)
+		state.streamID = streamID
 		if !s.tryReserveCurrent(state) {
+			state.cancelUpload()
 			s.sendError(envelope.EventID, streamID, types.NewErrorWithStatusCode(errors.New("another response.create is already in progress on this websocket connection"), types.ErrorCodeInvalidRequest, http.StatusConflict, types.ErrOptionWithSkipRetry()))
 			continue
 		}
@@ -189,6 +198,7 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
 }
 
 func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []byte, envelope responsesWSCreateEvent, streamID string, requestID string) {
+	defer state.cancelUpload()
 	create, parseErr := normalizeResponsesWSCreateEvent(message, envelope, streamID)
 	var apiErr *types.NewAPIError
 	var upstreamURLs []string
@@ -303,6 +313,12 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	}
 	if apiErr = checkResponsesWSModelAccess(c, modelName); apiErr != nil {
 		return apiErr
+	}
+	if apiErr = service.PlanVideoRequest(c, create.Body); apiErr != nil {
+		return apiErr
+	}
+	if state.uploadCtx != nil {
+		c.Set(videoUploadContextKey, state.uploadCtx)
 	}
 	service.GetChannelConstraints(c).AddFilter(appdto.ChannelFilter{Kind: appdto.FilterRequestPath, RequestPath: c.Request.URL.Path})
 
@@ -481,6 +497,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				info.RecordWebSocketCPAStatus(incoming.cpaStatus)
 				continue
 			}
+			incoming.body = service.VideoResponse(c, incoming.body)
 			info.SetFirstResponseTime()
 			var event struct {
 				dto.ResponsesStreamResponse
@@ -561,6 +578,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					accepted = true
 					if event.Response != nil && event.Response.ID != "" {
 						responseID = event.Response.ID
+						service.RememberVideoResponse(c, responseID)
 					}
 				}
 				accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
@@ -774,6 +792,7 @@ func reloadResponsesWSCreate(c *gin.Context, create *responsesWSCreateRequest) *
 	request.Stream = nil
 	request.StreamOptions = nil
 	create.Request = request
+	create.Body = body
 	return nil
 }
 
