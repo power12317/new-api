@@ -326,7 +326,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		if apiErr = s.restoreConnectionContext(c, modelName); apiErr != nil {
 			return apiErr
 		}
-		if apiErr = CheckReasoningRequest(c, types.RelayFormatOpenAIResponses, modelName, originalEffort); apiErr != nil {
+		if apiErr = prepareWSReasoning(c, &create, modelName, originalEffort); apiErr != nil {
 			service.RecordRelayErrorLog(c, 0, apiErr, &relaycommon.RelayInfo{OriginModelName: modelName})
 			return apiErr
 		}
@@ -356,7 +356,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			if apiErr != nil {
 				return apiErr
 			}
-			if apiErr = CheckReasoningRequest(c, types.RelayFormatOpenAIResponses, modelName, originalEffort); apiErr != nil {
+			if apiErr = prepareWSReasoning(c, &create, modelName, originalEffort); apiErr != nil {
 				service.RecordRelayErrorLog(c, 0, apiErr, &relaycommon.RelayInfo{OriginModelName: modelName})
 				return apiErr
 			}
@@ -769,6 +769,26 @@ func connectionOtherSettings(c *gin.Context, channel *appmodel.Channel) dto.Chan
 		otherSettings.AdvancedCustom = plugin.Plugin.Meta.ChannelRelayConfig(plugin.Plugin.ChannelConfigFor(otherSettings.PluginConfig), otherSettings.PluginRoutes)
 	}
 	return otherSettings
+}
+
+// Rebuild a retry from this create's original body, never from a previous
+// channel's mapped bytes or another response on the same socket.
+func prepareWSReasoning(c *gin.Context, create *responsesWSCreateRequest, name, effort string) *types.NewAPIError {
+	restored, err := RestoreReasoningRequest(c)
+	if err != nil {
+		return err
+	}
+	if err = CheckReasoningRequest(c, types.RelayFormatOpenAIResponses, name, effort); err != nil {
+		return err
+	}
+	mapped, err := MapReasoningRequest(c, types.RelayFormatOpenAIResponses)
+	if err != nil {
+		return err
+	}
+	if mapped || restored {
+		return reloadResponsesWSCreate(c, create)
+	}
+	return nil
 }
 
 // reloadResponsesWSCreate decodes a create body the request plugins' ingress

@@ -125,6 +125,8 @@ export async function setModelReasoning(change: {
   model_name: string
   effort?: string
   enabled?: boolean
+  map_to?: string
+  mappings_only?: boolean
   supported_efforts?: string[]
 }) {
   const url = change.effort

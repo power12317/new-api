@@ -368,6 +368,9 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	info.requestInferredToolKey = ""
 	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || channelMeta.ChannelSetting.PassThroughBodyEnabled {
 		info.ReasoningEffort = ""
+		if mapping := CurrentReasoningMapping(c); mapping != nil {
+			info.ReasoningEffort = mapping.Target
+		}
 		info.ReasoningConversion = nil
 	} else {
 		info.ReasoningEffort = reasoningEffortFromRequest(info.Request)
@@ -639,11 +642,15 @@ func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 		reqId = common.NewRequestId()
 	}
 	reasoningEffort := reasoningEffortFromRequest(request)
+	requestedEffort := reasoningEffort
+	if mapping := CurrentReasoningMapping(c); mapping != nil && mapping.Requested != "" {
+		requestedEffort = mapping.Requested
+	}
 	originModelName := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 	info := &RelayInfo{
 		Request:                request,
 		ReasoningEffort:        reasoningEffort,
-		RequestReasoningEffort: reasoningEffort,
+		RequestReasoningEffort: requestedEffort,
 
 		RequestId:  reqId,
 		UserId:     common.GetContextKeyInt(c, constant.ContextKeyUserId),

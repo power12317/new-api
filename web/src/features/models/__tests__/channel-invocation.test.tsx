@@ -244,3 +244,60 @@ it('keeps the saved effort when a switch update fails', async () => {
   expect(await screen.findByRole('alert')).toHaveTextContent('offline')
   expect(toggle).toBeChecked()
 })
+
+it('maps multiple levels to one target, keeps them selectable and resets mappings separately', async () => {
+  const supported_efforts = ['low', 'high', 'xhigh', 'max', 'ultra']
+  let rules: Record<string, string> = {}
+  vi.spyOn(api, 'get').mockImplementation(async () => ({
+    data: {
+      success: true,
+      data: {
+        supported_efforts,
+        disabled_efforts: ['low'],
+        effort_mapping: rules,
+      },
+    },
+  }))
+  const put = vi.spyOn(api, 'put').mockImplementation(async (_, payload) => {
+    const change = payload as {
+      effort: string
+      map_to: string
+      mappings_only?: boolean
+    }
+    rules = change.mappings_only
+      ? {}
+      : { ...rules, [change.effort]: change.map_to }
+    return { data: { success: true } }
+  })
+  mount(<ModelReasoningPanel model={model} />)
+  const user = userEvent.setup()
+  for (const name of ['max', 'xhigh', 'ultra']) {
+    const select = await screen.findByRole('combobox', {
+      name: `Map ${name} to`,
+    })
+    await waitFor(() => expect(select).toBeEnabled())
+    await user.selectOptions(select, 'high')
+    await waitFor(() => expect(select).toHaveValue('high'))
+    expect(put).toHaveBeenLastCalledWith(
+      '/api/models/reasoning_effort_status',
+      { model_name: 'channel-only', effort: name, map_to: 'high' }
+    )
+    expect(screen.getByRole('switch', { name })).toBeChecked()
+  }
+  expect(screen.getByRole('combobox', { name: 'Map high to' })).toBeDisabled()
+  expect(screen.getByRole('switch', { name: 'high' })).toHaveAttribute(
+    'aria-disabled',
+    'true'
+  )
+  const clear = screen.getByRole('button', { name: 'Clear effort mappings' })
+  await waitFor(() => expect(clear).toBeEnabled())
+  await user.click(clear)
+  await waitFor(() =>
+    expect(screen.getByRole('combobox', { name: 'Map max to' })).toHaveValue('')
+  )
+  expect(screen.getByRole('switch', { name: 'low' })).not.toBeChecked()
+  expect(put).toHaveBeenLastCalledWith('/api/models/reasoning_efforts/reset', {
+    model_name: 'channel-only',
+    mappings_only: true,
+  })
+})

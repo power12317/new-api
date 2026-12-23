@@ -574,6 +574,9 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	if textInference && req.Method == http.MethodPost {
 		negotiateCPAStatus(req.Header, info)
 	}
+	if err = common.MapReasoningHeaders(c, req.Header); err != nil {
+		return nil, err
+	}
 	if err = signUpstreamRequest(a, c, info, req.Method, req.URL, req.Header); err != nil {
 		return nil, err
 	}
@@ -679,6 +682,9 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	}
 	info.CPAStatusNegotiated = targetHeader.Get(common.CPAStatusHeader) == "1"
 	targetHeader.Set("Content-Type", c.Request.Header.Get("Content-Type"))
+	if err = common.MapReasoningHeaders(c, targetHeader); err != nil {
+		return nil, err
+	}
 	if _, signs := a.(RequestSigner); signs {
 		targetURL, parseErr := url.Parse(fullRequestURL)
 		if parseErr != nil {

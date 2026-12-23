@@ -329,6 +329,11 @@ func waitPerfCounters(t *testing.T, wantRequests int64) (requests, successes int
 
 func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*websocket.Conn, *http.Request), httpEvents ...string) *responsesWSBillingTest {
 	t.Helper()
+	return newResponsesRelayTest(t, "ws-billing", http.Header{}, expression, handle, httpEvents...)
+}
+
+func newResponsesRelayTest(t *testing.T, name string, headers http.Header, expression string, handle func(*websocket.Conn, *http.Request), httpEvents ...string) *responsesWSBillingTest {
+	t.Helper()
 	user, token := setupResponsesWSRequestTest(t)
 	previousTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 30
@@ -347,10 +352,12 @@ func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*web
 		common.BatchUpdateEnabled, common.LogConsumeEnabled, constant.CountToken, common.QuotaPerUnit = previousBatch, previousLogs, previousCount, previousQuota
 		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
 	})
-	expressions, err := common.Marshal(map[string]string{"ws-billing": expression})
+	expressions, err := common.Marshal(map[string]string{name: expression})
+	require.NoError(t, err)
+	modes, err := common.Marshal(map[string]string{name: "tiered_expr"})
 	require.NoError(t, err)
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
-		"billing_setting.billing_mode":    `{"ws-billing":"tiered_expr"}`,
+		"billing_setting.billing_mode":    string(modes),
 		"billing_setting.billing_expr":    string(expressions),
 		"group_ratio_setting.group_ratio": `{"default":1}`,
 		"perf_metrics_setting.enabled":    "true",
@@ -389,15 +396,17 @@ func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*web
 		handle(ws, r)
 	}))
 	t.Cleanup(upstream.Close)
-	channel := &model.Channel{Name: "responses-ws-upstream", Key: "upstream-first\nupstream-second", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Group: "default", Models: "ws-billing", BaseURL: &upstream.URL,
+	channel := &model.Channel{Name: "responses-ws-upstream", Key: "upstream-first\nupstream-second", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Group: "default", Models: name, BaseURL: &upstream.URL,
 		ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling}}
 	modelMapping := `{"ws-billing":"gpt-4o"}`
-	channel.ModelMapping = &modelMapping
+	if name == "ws-billing" {
+		channel.ModelMapping = &modelMapping
+	}
 	channel.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
 	channel.SetOtherSettings(dto.ChannelOtherSettings{AllowServiceTier: true})
 	require.NoError(t, model.DB.Create(channel).Error)
 	fixture.channel = channel
-	require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: "ws-billing", Group: "default", Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: name, Group: "default", Enabled: true}).Error)
 	t.Cleanup(func() {
 		require.NoError(t, model.LOG_DB.Where("token_id = ?", token.Id).Delete(&model.Log{}).Error)
 		require.NoError(t, model.DB.Where("channel_id = ?", channel.Id).Delete(&model.Ability{}).Error)
@@ -417,7 +426,8 @@ func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*web
 	gateway := httptest.NewServer(engine)
 	fixture.gatewayURL = gateway.URL
 	t.Cleanup(gateway.Close)
-	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gateway.URL, "http")+"/v1/responses", http.Header{"Authorization": []string{"Bearer sk-" + token.Key}})
+	headers.Set("Authorization", "Bearer sk-"+token.Key)
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gateway.URL, "http")+"/v1/responses", headers)
 	require.NoError(t, err)
 	fixture.client = client
 	t.Cleanup(func() { fixture.closeAndWait(t) })
@@ -1752,6 +1762,14 @@ func TestReasoningHTTPAndLockedSocket(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("HTTP relay did not finish", mode, resp.StatusCode, string(data))
 		}
+		if mode == "override" {
+			// The override is denied after reserving the token's last 1000
+			// units. Wait for its async refund before the next HTTP request.
+			require.Eventually(t, func() bool {
+				var token model.Token
+				return model.DB.First(&token, fixture.token.Id).Error == nil && token.RemainQuota == 1000
+			}, 3*time.Second, 10*time.Millisecond)
+		}
 		assert.Equal(t, 403, resp.StatusCode, "%s %s", mode, data)
 		assert.Contains(t, string(data), "model_reasoning_effort_disabled")
 		assert.Contains(t, string(data), "Reasoning effort 'high' has been disabled for model 'ws-billing'. Available reasoning efforts: low.")
@@ -1759,4 +1777,180 @@ func TestReasoningHTTPAndLockedSocket(t *testing.T) {
 	fixture.closeAndWait(t)
 	assert.Equal(t, int32(2), upstream.Load())
 	assertResponsesWSAccounting(t, fixture, []int{1000, 1000})
+}
+
+func TestAstraEffortMappingOnWire(t *testing.T) {
+	const name = "gpt-6.3-astra"
+	const metadata = "X-Codex-Turn-Metadata"
+	const prompt = "<multi_agent_mode>Proactive delegation</multi_agent_mode> max xhigh ultra"
+	const body = `{"model":"gpt-6.3-astra","reasoning":{"effort":"xhigh","summary":"auto"},"input":[{"role":"developer","content":"<multi_agent_mode>Proactive delegation</multi_agent_mode> max xhigh ultra"}],"client_metadata":{"x-codex-turn-metadata":"{\"reasoning_effort\":\"ultra\",\"turn_id\":\"a\",\"tool_namespaces_info\":[\"max\"]}"}}`
+	const head = `{"reasoning_effort":"ultra","turn_id":"a"}`
+	const result = `{"id":"resp_%d","status":"completed","model":"gpt-6.3-astra","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+	type capture struct {
+		Header string
+		Body   []byte
+	}
+	for _, pass := range []bool{false, true} {
+		t.Run(fmt.Sprintf("passthrough=%t", pass), func(t *testing.T) {
+			received := make(chan capture, 4)
+			f := newResponsesRelayTest(t, name, http.Header{metadata: {head}}, `tier("request", fixed(0.00002))`, func(ws *websocket.Conn, r *http.Request) {
+				for n := 1; ; n++ {
+					_, raw, err := ws.ReadMessage()
+					if err != nil {
+						return
+					}
+					received <- capture{r.Header.Get(metadata), raw}
+					if ws.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"response.completed","response":`+result+`}`, n))) != nil {
+						return
+					}
+				}
+			})
+			f.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				received <- capture{r.Header.Get(metadata), raw}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, result, 0)
+			}
+			f.channel.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true, PassThroughBodyEnabled: pass})
+			require.NoError(t, model.DB.Model(f.channel).Updates(map[string]any{"setting": f.channel.Setting, "header_override": `{"X-Codex-Turn-Metadata":"{client_header:X-Codex-Turn-Metadata}"}`}).Error)
+			levels := []string{"high", "max", "xhigh", "ultra", "persistent"}
+			for _, source := range []string{"max", "xhigh", "ultra"} {
+				require.NoError(t, model.SetReasoningMapping(t.Context(), name, source, "high", levels, 1))
+			}
+			if !pass {
+				require.NoError(t, model.DB.Model(f.channel).Update("param_override", `{"reasoning":{"effort":"medium","summary":"auto"}}`).Error)
+			}
+			req, err := http.NewRequest("POST", f.gatewayURL+"/v1/responses", strings.NewReader(body))
+			require.NoError(t, err)
+			req.Header.Set("Authorization", "Bearer sk-"+f.token.Key)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(metadata, head)
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			data, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			require.NoError(t, err)
+			require.Equal(t, 200, resp.StatusCode, string(data))
+			require.NoError(t, model.DB.Model(f.channel).Update("param_override", nil).Error)
+			require.NoError(t, f.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","response":`+body+`}`)))
+			require.Equal(t, "response.completed", readResponsesWSTestEvent(t, f.client)["type"])
+			for range 2 {
+				got := <-received
+				assert.JSONEq(t, `{"turn_id":"a","reasoning_effort":"high"}`, got.Header)
+				var sent struct {
+					Reasoning dto.Reasoning
+					Input     []struct{ Content string }
+					Client    map[string]string `json:"client_metadata"`
+				}
+				require.NoError(t, common.Unmarshal(got.Body, &sent))
+				assert.Equal(t, "high", sent.Reasoning.Effort)
+				assert.Equal(t, "auto", sent.Reasoning.Summary)
+				require.Len(t, sent.Input, 1)
+				assert.Equal(t, prompt, sent.Input[0].Content)
+				assert.JSONEq(t, `{"turn_id":"a","reasoning_effort":"high","tool_namespaces_info":["max"]}`, sent.Client["x-codex-turn-metadata"])
+			}
+			require.NoError(t, model.SetReasoningMapping(t.Context(), name, "persistent", "high", levels, 1))
+			next := `{"type":"response.create","model":"gpt-6.3-astra","previous_response_id":"resp_1","reasoning":{"effort":"low"},"input":[{"type":"configuration_update","reasoning":{"effort":"max"}},{"type":"configuration_update","reasoning":{"effort":"disabled"}}],"client_metadata":{"x-codex-turn-metadata":"{\"reasoning_effort\":\"persistent\"}"}}`
+			require.NoError(t, f.client.WriteMessage(websocket.TextMessage, []byte(next)))
+			require.Equal(t, "response.completed", readResponsesWSTestEvent(t, f.client)["type"])
+			got := <-received
+			var sent struct {
+				Reasoning dto.Reasoning
+				Input     []struct{ Reasoning dto.Reasoning }
+				Client    map[string]string `json:"client_metadata"`
+			}
+			require.NoError(t, common.Unmarshal(got.Body, &sent))
+			assert.Equal(t, "low", sent.Reasoning.Effort)
+			require.Len(t, sent.Input, 2)
+			for _, item := range sent.Input {
+				assert.Equal(t, "high", item.Reasoning.Effort)
+			}
+			assert.JSONEq(t, `{"reasoning_effort":"high"}`, sent.Client["x-codex-turn-metadata"])
+			f.closeAndWait(t)
+			assert.Equal(t, int32(1), f.connections.Load())
+			var logs []model.Log
+			require.NoError(t, model.LOG_DB.Where("type = ? AND token_id = ?", model.LogTypeConsume, f.token.Id).Order("id").Find(&logs).Error)
+			require.Len(t, logs, 3)
+			for i, selected := range []string{"ultra", "ultra", "persistent"} {
+				var other map[string]any
+				require.NoError(t, common.UnmarshalJsonStr(logs[i].Other, &other))
+				assert.Equal(t, selected, other["request_reasoning_effort"])
+				assert.Equal(t, "high", other["reasoning_effort"])
+			}
+		})
+	}
+}
+
+func TestReasoningMappingProtocolAndRetry(t *testing.T) {
+	modelManagementDB(t, "sqlite", "")
+	require.NoError(t, i18n.Init())
+	const name = "gpt-6.3-astra"
+	levels := []string{"low", "medium", "high", "max", "xhigh", "ultra", "persistent"}
+	for _, source := range []string{"max", "xhigh", "ultra", "persistent"} {
+		require.NoError(t, model.SetReasoningMapping(t.Context(), name, source, "high", levels, 1))
+	}
+	require.NoError(t, model.SetReasoningEffort(t.Context(), name, "low", false, levels, 1))
+	require.NoError(t, model.SetReasoningMapping(t.Context(), "fallback", "max", "medium", levels, 1))
+	for _, tc := range []struct {
+		format      types.RelayFormat
+		input, want string
+	}{
+		{types.RelayFormatOpenAI, `{"reasoning_effort":"MAX","messages":[{"role":"user","content":"max"}]}`, `{"reasoning_effort":"high","messages":[{"role":"user","content":"max"}]}`},
+		{types.RelayFormatOpenAI, `{"reasoning":{"effort":"xhigh","summary":"auto"}}`, `{"reasoning":{"effort":"high","summary":"auto"}}`},
+		{types.RelayFormatClaude, `{"output_config":{"effort":"max"}}`, `{"output_config":{"effort":"high"}}`},
+		{types.RelayFormatGemini, `{"generation_config":{"thinking_config":{"thinking_level":"XHIGH"}}}`, `{"generation_config":{"thinking_config":{"thinking_level":"HIGH"}}}`},
+		{types.RelayFormatOpenAIResponses, `{"model":"gpt-6.3-astra@effort:max"}`, `{"model":"gpt-6.3-astra@effort:high"}`},
+		{types.RelayFormatOpenAIResponses, `{"model":"gpt-6.3-astra-xhigh"}`, `{"model":"gpt-6.3-astra-high"}`},
+		{types.RelayFormatOpenAIResponses, `{"model":"gpt-6.3-astra(max)"}`, `{"model":"gpt-6.3-astra(high)"}`},
+		{types.RelayFormatOpenAIResponses, `{"reasoning":{"effort":"disabled"}}`, ""},
+		{types.RelayFormatOpenAIResponses, `{"reasoning":{"effort":"future-v3"},"input":[{"type":"message","reasoning":{"effort":"max"}}]}`, ""},
+		{types.RelayFormatOpenAIResponses, `{"client_metadata":{"x-codex-turn-metadata":"{\"reasoning_effort\":\"max\"}"}}`, `{"client_metadata":{"x-codex-turn-metadata":"{\"reasoning_effort\":\"high\"}"}}`},
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/v1/responses", strings.NewReader(tc.input))
+		require.Nil(t, relay.CheckReasoningRequest(c, tc.format, name, ""))
+		changed, err := relay.MapReasoningRequest(c, tc.format)
+		require.Nil(t, err)
+		storage, readErr := common.GetBodyStorage(c)
+		require.NoError(t, readErr)
+		data, readErr := storage.Bytes()
+		require.NoError(t, readErr)
+		if tc.want == "" {
+			assert.False(t, changed)
+			assert.Equal(t, tc.input, string(data))
+		} else {
+			assert.True(t, changed)
+			assert.JSONEq(t, tc.want, string(data))
+		}
+		common.CleanupBodyStorage(c)
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	defer common.CleanupBodyStorage(c)
+	c.Request = httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"reasoning":{"effort":"max"}}`))
+	for i, modelName := range []string{name, "fallback"} {
+		if i > 0 {
+			restored, err := relay.RestoreReasoningRequest(c)
+			require.Nil(t, err)
+			require.True(t, restored)
+		}
+		c.Set("model_mapping", fmt.Sprintf(`{"alias":"%s"}`, modelName))
+		require.Nil(t, relay.CheckReasoningRequest(c, types.RelayFormatOpenAIResponses, "alias", ""))
+		changed, err := relay.MapReasoningRequest(c, types.RelayFormatOpenAIResponses)
+		require.Nil(t, err)
+		require.True(t, changed)
+		raw, readErr := io.ReadAll(c.Request.Body)
+		require.NoError(t, readErr)
+		assert.JSONEq(t, []string{`{"reasoning":{"effort":"high"}}`, `{"reasoning":{"effort":"medium"}}`}[i], string(raw))
+	}
+	// A conflicting alias must not block new levels or remap a public target.
+	require.NoError(t, model.SetReasoningMapping(t.Context(), "alias", "high", "medium", levels, 1))
+	c.Set("model_mapping", fmt.Sprintf(`{"alias":"%s"}`, name))
+	require.Nil(t, relay.CheckReasoningRequest(c, types.RelayFormatOpenAIResponses, "alias", "future-v3"))
+	denied, _ := gin.CreateTestContext(httptest.NewRecorder())
+	defer common.CleanupBodyStorage(denied)
+	denied.Request = httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"input":[{"type":"configuration_update","reasoning":{"effort":"low"}}]}`))
+	denial := relay.CheckReasoningRequest(denied, types.RelayFormatOpenAIResponses, name, "")
+	require.NotNil(t, denial)
+	assert.Equal(t, relay.ReasoningDisabledCode, denial.GetErrorCode())
 }

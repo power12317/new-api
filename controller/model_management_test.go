@@ -1880,6 +1880,30 @@ func TestModelReasoningDatabaseMatrix(t *testing.T) {
 			}
 			all := []string{"low", "medium", "high", "xhigh", "max"}
 			assert.Equal(t, all, read().Allowed)
+			for _, source := range []string{"max", "xhigh"} {
+				modelManagementRequest(t, SetModelReasoningEffort, "PUT", "/api/models/reasoning_effort_status", map[string]any{"model_name": name, "effort": source, "map_to": "high"}, &result)
+				require.True(t, result.Success)
+			}
+			require.NoError(t, db.AutoMigrate(&model.ModelReasoningPolicy{}))
+			mapped := read()
+			assert.Equal(t, all, mapped.Allowed)
+			assert.Equal(t, map[string]string{"max": "high", "xhigh": "high"}, mapped.Mapping)
+			for _, pair := range [][2]string{{"low", "low"}, {"low", "max"}, {"high", "low"}, {"high", "max"}, {"low", "unknown"}} {
+				assert.Error(t, model.SetReasoningMapping(t.Context(), name, pair[0], pair[1], all, 1))
+			}
+			assert.Error(t, model.SetReasoningEffort(t.Context(), name, "high", false, all, 1))
+			require.NoError(t, model.SetReasoningEffort(t.Context(), name, "low", false, all, 1))
+			require.NoError(t, model.SetReasoningEffort(t.Context(), name, "", true, nil, 1))
+			assert.Equal(t, mapped.Mapping, read().Mapping)
+			require.NoError(t, model.SetReasoningMapping(t.Context(), name, "max", "", all, 1))
+			require.NoError(t, model.SetReasoningEffort(t.Context(), name, "max", false, all, 1))
+			assert.Error(t, model.SetReasoningMapping(t.Context(), name, "medium", "max", all, 1))
+			modelManagementRequest(t, ResetModelReasoningEfforts, "PUT", "/api/models/reasoning_efforts/reset", map[string]any{"model_name": name, "mappings_only": true}, &result)
+			require.True(t, result.Success)
+			reset := read()
+			assert.Empty(t, reset.Mapping)
+			assert.Equal(t, []string{"max"}, reset.Disabled)
+			require.NoError(t, model.SetReasoningEffort(t.Context(), name, "", true, nil, 1))
 			for _, effort := range []string{"xhigh", "max", "max"} {
 				modelManagementRequest(t, SetModelReasoningEffort, "PUT", "/api/models/reasoning_effort_status", map[string]any{"model_name": name, "effort": effort, "enabled": false}, &result)
 				require.True(t, result.Success)

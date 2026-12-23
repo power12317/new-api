@@ -151,6 +151,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 
+	if _, newAPIError = relay.MapReasoningRequest(c, relayFormat); newAPIError != nil {
+		return
+	}
 	request, err := helper.GetAndValidateRequest(c, relayFormat)
 	if err != nil {
 		// Map "request body too large" to 413 so clients can handle it correctly
@@ -222,9 +225,26 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 		if retryParam.GetRetry() > 0 {
+			restored, restoreErr := relay.RestoreReasoningRequest(c)
+			if restoreErr != nil {
+				newAPIError = restoreErr
+				return
+			}
 			if newAPIError = relay.CheckReasoningRequest(c, relayFormat, relayInfo.OriginModelName, ""); newAPIError != nil {
 				service.RecordRelayErrorLog(c, channel.Id, newAPIError, relayInfo)
 				return
+			}
+			mapped, mapErr := relay.MapReasoningRequest(c, relayFormat)
+			if mapErr != nil {
+				newAPIError = mapErr
+				return
+			}
+			if mapped || restored {
+				relayInfo.Request, err = helper.GetAndValidateRequest(c, relayFormat)
+				if err != nil {
+					newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+					return
+				}
 			}
 		}
 		service.AppendUsedChannel(c, channel.Id)

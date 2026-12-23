@@ -57,9 +57,6 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		if err != nil {
 			return nil, nil, nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
 		}
-		if denial := checkPassthroughReasoning(c, info, storage); denial != nil {
-			return nil, nil, nil, denial
-		}
 		if apiErr := requestplugin.PassThrough(c, info, storage); apiErr != nil {
 			return nil, nil, nil, apiErr
 		}
@@ -104,7 +101,8 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		}
 	}
 	// egress reads the body as it is sent, after the channel finalized it.
-	if denial := checkOutboundReasoning(c, info, jsonData); denial != nil {
+	jsonData, denial := mapOutboundReasoning(c, info, jsonData)
+	if denial != nil {
 		return nil, nil, nil, denial
 	}
 	if apiErr = requestplugin.Egress(c, info, jsonData); apiErr != nil {

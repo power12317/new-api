@@ -21,6 +21,7 @@ import (
 type ModelReasoningPolicy struct {
 	ID          string `gorm:"size:64;primaryKey"`
 	ModelName   string `gorm:"type:text;not null"`
+	Mapping     string `gorm:"type:text"`
 	Disabled    string `gorm:"type:text;not null"`
 	Supported   string `gorm:"type:text;not null"`
 	UpdatedBy   int
@@ -28,8 +29,9 @@ type ModelReasoningPolicy struct {
 }
 
 type ReasoningLevels struct {
-	Supported []string `json:"supported_efforts"`
-	Disabled  []string `json:"disabled_efforts"`
+	Mapping   map[string]string `json:"effort_mapping,omitempty"`
+	Supported []string          `json:"supported_efforts"`
+	Disabled  []string          `json:"disabled_efforts"`
 }
 
 func (levels ReasoningLevels) Allowed() []string {
@@ -83,11 +85,8 @@ func LoadReasoningPolicies(ctx context.Context, names []string) (map[string]Reas
 			return nil, err
 		}
 		for _, row := range rows {
-			var levels ReasoningLevels
-			if err := common.UnmarshalJsonStr(row.Disabled, &levels.Disabled); err != nil {
-				return nil, err
-			}
-			if err := common.UnmarshalJsonStr(row.Supported, &levels.Supported); err != nil {
+			levels, err := row.levels()
+			if err != nil {
 				return nil, err
 			}
 			result[row.ModelName] = levels
@@ -96,10 +95,47 @@ func LoadReasoningPolicies(ctx context.Context, names []string) (map[string]Reas
 	return result, nil
 }
 
+func (row ModelReasoningPolicy) levels() (ReasoningLevels, error) {
+	var levels ReasoningLevels
+	if err := common.UnmarshalJsonStr(row.Disabled, &levels.Disabled); err != nil {
+		return levels, err
+	}
+	if err := common.UnmarshalJsonStr(row.Supported, &levels.Supported); err != nil {
+		return levels, err
+	}
+	if row.Mapping != "" {
+		if err := common.UnmarshalJsonStr(row.Mapping, &levels.Mapping); err != nil {
+			return levels, err
+		}
+	}
+	return levels, nil
+}
+
+// MergeEffortMappings keeps the public model's rules ahead of its aliases.
+// Ignore lower-priority rules that would create a chain or a cycle.
+func (levels *ReasoningLevels) MergeEffortMappings(rules map[string]string) {
+	if len(rules) == 0 {
+		return
+	}
+	if levels.Mapping == nil {
+		levels.Mapping = make(map[string]string)
+	}
+	targets := make(map[string]bool, len(levels.Mapping))
+	for _, target := range levels.Mapping {
+		targets[target] = true
+	}
+	for source, target := range rules {
+		if levels.Mapping[source] == "" && levels.Mapping[target] == "" && !targets[source] {
+			levels.Mapping[source] = target
+		}
+	}
+}
+
 func EffectiveReasoningLevels(policies map[string]ReasoningLevels, names []string) ReasoningLevels {
 	var result ReasoningLevels
 	for _, name := range names {
 		levels := policies[name]
+		result.MergeEffortMappings(levels.Mapping)
 		if len(result.Supported) == 0 {
 			result.Supported = levels.Supported
 		}
@@ -113,16 +149,55 @@ func EffectiveReasoningLevels(policies map[string]ReasoningLevels, names []strin
 }
 
 func SetReasoningEffort(ctx context.Context, name, effort string, enabled bool, supported []string, actor int) error {
+	if effort == "" && !enabled {
+		return errors.New("Invalid reasoning effort")
+	}
+	return updateReasoningPolicy(ctx, name, supported, actor, func(levels *ReasoningLevels) error {
+		switch {
+		case effort == "":
+			levels.Disabled = []string{}
+		case enabled:
+			levels.Disabled = slices.DeleteFunc(levels.Disabled, func(s string) bool { return s == effort })
+		case !slices.Contains(supported, effort):
+			return errors.New("Invalid reasoning effort")
+		case !slices.Contains(levels.Disabled, effort):
+			levels.Disabled = append(levels.Disabled, effort)
+			if len(levels.Allowed()) == 0 {
+				return errors.New("Keep at least one reasoning effort enabled")
+			}
+		}
+		return nil
+	})
+}
+
+// SetReasoningMapping edits one source at a time, preserving concurrent
+// changes to other levels. Empty source and target clear all mappings.
+func SetReasoningMapping(ctx context.Context, name, source, target string, supported []string, actor int) error {
+	return updateReasoningPolicy(ctx, name, supported, actor, func(levels *ReasoningLevels) error {
+		switch {
+		case source == "" && target == "":
+			levels.Mapping = nil
+		case target == "":
+			delete(levels.Mapping, source)
+		case target == "ultra" || target == "persistent":
+			return errors.New("Choose a provider effort as the target, not a Codex client mode")
+		case !slices.Contains(supported, source) || !slices.Contains(supported, target) || source == target:
+			return errors.New("Invalid reasoning effort mapping")
+		default:
+			if levels.Mapping == nil {
+				levels.Mapping = make(map[string]string)
+			}
+			levels.Mapping[source] = target
+		}
+		return nil
+	})
+}
+
+func updateReasoningPolicy(ctx context.Context, name string, supported []string, actor int, change func(*ReasoningLevels) error) error {
 	if name == "" || len(name) > 2048 || strings.ContainsAny(name, "\x00\r\n") {
 		return errors.New("Invalid model name")
 	}
 	id := reasoningModelID(name)
-	if effort == "" && enabled {
-		return DB.WithContext(ctx).Where("id = ?", id).Delete(&ModelReasoningPolicy{}).Error
-	}
-	if effort == "" || (!enabled && !slices.Contains(supported, effort)) {
-		return errors.New("Invalid reasoning effort")
-	}
 	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		row := ModelReasoningPolicy{ID: id, ModelName: name, Disabled: "[]", Supported: "[]"}
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
@@ -131,26 +206,37 @@ func SetReasoningEffort(ctx context.Context, name, effort string, enabled bool, 
 		if err := lockForUpdate(tx).First(&row, "id = ?", id).Error; err != nil {
 			return err
 		}
-		levels := ReasoningLevels{Supported: supported}
-		if err := common.UnmarshalJsonStr(row.Disabled, &levels.Disabled); err != nil {
+		levels, err := row.levels()
+		if err != nil {
 			return err
 		}
-		if enabled {
-			levels.Disabled = slices.DeleteFunc(levels.Disabled, func(s string) bool { return s == effort })
-		} else if !slices.Contains(levels.Disabled, effort) {
-			levels.Disabled = append(levels.Disabled, effort)
+		if len(supported) > 0 {
+			levels.Supported = supported
 		}
-		if len(levels.Disabled) == 0 {
+		if err := change(&levels); err != nil {
+			return err
+		}
+		if len(levels.Disabled) == 0 && len(levels.Mapping) == 0 {
 			return tx.Delete(&row).Error
 		}
-		if !enabled && len(levels.Allowed()) == 0 {
-			return errors.New("Keep at least one reasoning effort enabled")
+		for source, target := range levels.Mapping {
+			if levels.Mapping[target] != "" {
+				return errors.New("Chained reasoning effort mappings are not allowed")
+			}
+			if slices.Contains(levels.Disabled, target) || slices.Contains(levels.Disabled, source) {
+				return errors.New("Remove the mapping before disabling this reasoning effort")
+			}
 		}
+		mappingJSON, err := common.Marshal(levels.Mapping)
+		if err != nil {
+			return err
+		}
+		row.Mapping = string(mappingJSON)
 		disabledJSON, err := common.Marshal(levels.Disabled)
 		if err != nil {
 			return err
 		}
-		supportedJSON, err := common.Marshal(supported)
+		supportedJSON, err := common.Marshal(levels.Supported)
 		if err != nil {
 			return err
 		}

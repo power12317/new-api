@@ -89,6 +89,16 @@ func ApplyReasoningModelSuffix(c *gin.Context, info *relaycommon.RelayInfo, outb
 		selected.hasThinking = true
 	}
 
+	if mapping := relaycommon.CurrentReasoningMapping(c); mapping != nil && selected.hasThinking {
+		if target := mapping.Targets[string(selected.intent.Effort)]; target != "" {
+			mapping.Target = target
+			selected.intent.Effort = reasoning.Effort(target)
+			selected.intent.Mode = reasoning.ModeEnabled
+			if target == string(reasoning.EffortNone) {
+				selected.intent.Mode = reasoning.ModeDisabled
+			}
+		}
+	}
 	if selected.hasThinking {
 		explicit, explicitDiagnostics, err := explicitIntentFromRequest(info.Request)
 		if err != nil {

@@ -96,6 +96,7 @@ func modelEffortOptions(c *gin.Context, name string) (modelEffortSettings, error
 		return result, err
 	}
 	stored := policies[name]
+	result.Mapping = stored.Mapping
 	result.Disabled = append([]string{}, stored.Disabled...)
 	connections, err := model.GetModelConnections()
 	if err != nil {
@@ -140,9 +141,10 @@ func SetModelReasoningEffort(c *gin.Context) {
 		ModelName string   `json:"model_name"`
 		Effort    string   `json:"effort"`
 		Enabled   *bool    `json:"enabled"`
+		MapTo     *string  `json:"map_to"`
 		Supported []string `json:"supported_efforts"`
 	}
-	if common.DecodeJson(c.Request.Body, &input) != nil || input.Enabled == nil || !effortName.MatchString(input.Effort) || len(input.Supported) > 64 {
+	if common.DecodeJson(c.Request.Body, &input) != nil || (input.Enabled == nil) == (input.MapTo == nil) || !effortName.MatchString(input.Effort) || len(input.Supported) > 64 {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
@@ -161,6 +163,15 @@ func SetModelReasoningEffort(c *gin.Context) {
 			options.Supported = append(options.Supported, effort)
 		}
 	}
+	if input.MapTo != nil {
+		if err := model.SetReasoningMapping(c.Request.Context(), input.ModelName, input.Effort, *input.MapTo, options.Supported, c.GetInt("id")); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		recordManageAudit(c, "model.reasoning_mapping", map[string]any{"model_name": input.ModelName, "effort": input.Effort, "map_to": *input.MapTo})
+		common.ApiSuccess(c, nil)
+		return
+	}
 	if err := model.SetReasoningEffort(c.Request.Context(), input.ModelName, input.Effort, *input.Enabled, options.Supported, c.GetInt("id")); err != nil {
 		common.ApiError(c, err)
 		return
@@ -171,10 +182,20 @@ func SetModelReasoningEffort(c *gin.Context) {
 
 func ResetModelReasoningEfforts(c *gin.Context) {
 	var input struct {
-		ModelName string `json:"model_name"`
+		ModelName    string `json:"model_name"`
+		MappingsOnly bool   `json:"mappings_only"`
 	}
 	if common.DecodeJson(c.Request.Body, &input) != nil {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if input.MappingsOnly {
+		if err := model.SetReasoningMapping(c.Request.Context(), input.ModelName, "", "", nil, c.GetInt("id")); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		recordManageAudit(c, "model.reasoning_mapping_reset", map[string]any{"model_name": input.ModelName})
+		common.ApiSuccess(c, nil)
 		return
 	}
 	if err := model.SetReasoningEffort(c.Request.Context(), input.ModelName, "", true, nil, c.GetInt("id")); err != nil {

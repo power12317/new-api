@@ -26,6 +26,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Combobox } from '@/components/ui/combobox'
 import { Input } from '@/components/ui/input'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Switch } from '@/components/ui/switch'
 
 import { getModelReasoning, setModelReasoning } from '../api'
@@ -100,14 +101,30 @@ function EffortSettings(props: { name: string }) {
     supported.some((value) => !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(value))
   const disabled = settings.disabled_efforts
   const allowed = supported.filter((value) => !disabled.includes(value))
-  const choices = [...new Set([...supported, ...disabled])]
+  const mappings = new Map(Object.entries(settings.effort_mapping ?? {}))
+  const targets = new Set(mappings.values())
+  const choices = [...new Set([...supported, ...disabled, ...mappings.keys()])]
+  const availableTargets = allowed.filter(
+    (level) =>
+      !mappings.has(level) && level !== 'ultra' && level !== 'persistent'
+  )
   const pending = mutation.isPending
   return (
     <>
-      <div className='flex items-center justify-between gap-2'>
-        <h3 className='min-w-0 truncate font-medium' title={props.name}>
+      <div className='flex flex-wrap items-center justify-between gap-2'>
+        <h3 className='me-auto min-w-0 truncate font-medium' title={props.name}>
           {props.name}
         </h3>
+        <Button
+          size='sm'
+          variant='outline'
+          disabled={!mappings.size || pending}
+          onClick={() =>
+            mutation.mutate({ model_name: props.name, mappings_only: true })
+          }
+        >
+          {t('Clear effort mappings')}
+        </Button>
         <Button
           size='sm'
           variant='outline'
@@ -120,6 +137,11 @@ function EffortSettings(props: { name: string }) {
       <p className='text-muted-foreground text-sm'>
         {t(
           'Changes apply immediately to all channels. Keep at least one level enabled.'
+        )}
+      </p>
+      <p className='text-muted-foreground text-sm'>
+        {t(
+          'Mapped levels stay selectable. Remove a mapping before disabling either level.'
         )}
       </p>
       {settings.custom && (
@@ -143,10 +165,13 @@ function EffortSettings(props: { name: string }) {
         <div className='divide-y rounded-lg border'>
           {choices.map((effort) => {
             const enabled = !disabled.includes(effort)
+            const mapped = mappings.get(effort)
+            const options = availableTargets.filter((level) => level !== effort)
+            if (mapped && !options.includes(mapped)) options.push(mapped)
             return (
               <div
                 key={effort}
-                className='flex items-center justify-between gap-2 px-4 py-3'
+                className='flex flex-wrap items-center gap-2 px-3 py-3'
               >
                 <span className='min-w-0 truncate font-mono text-sm'>
                   {effort}
@@ -154,12 +179,46 @@ function EffortSettings(props: { name: string }) {
                 {settings.default_effort === effort && (
                   <Badge variant='secondary'>{t('Default')}</Badge>
                 )}
+                <NativeSelect
+                  className='ms-auto max-w-full sm:w-48'
+                  aria-label={t('Map {{effort}} to', { effort })}
+                  value={mapped ?? ''}
+                  disabled={
+                    pending ||
+                    invalid ||
+                    !enabled ||
+                    targets.has(effort) ||
+                    !options.length
+                  }
+                  onChange={(event) =>
+                    mutation.mutate({
+                      model_name: props.name,
+                      effort,
+                      map_to: event.target.value,
+                      supported_efforts: settings.custom
+                        ? supported
+                        : undefined,
+                    })
+                  }
+                >
+                  <NativeSelectOption value=''>
+                    {t('Default')}
+                  </NativeSelectOption>
+                  {options.map((target) => (
+                    <NativeSelectOption key={target} value={target}>
+                      {effort} → {target}
+                    </NativeSelectOption>
+                  ))}
+                </NativeSelect>
                 <Switch
-                  className='ms-auto'
                   aria-label={effort}
                   checked={enabled}
                   disabled={
-                    pending || invalid || (enabled && allowed.length <= 1)
+                    pending ||
+                    invalid ||
+                    Boolean(mapped) ||
+                    targets.has(effort) ||
+                    (enabled && allowed.length <= 1)
                   }
                   onCheckedChange={(checked) =>
                     mutation.mutate({

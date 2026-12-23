@@ -1,9 +1,12 @@
 package relay
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -12,8 +15,11 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 )
 
@@ -80,27 +86,231 @@ func reasoningParam(format types.RelayFormat) string {
 	}
 }
 
-func (p reasoningPolicy) checkBody(format types.RelayFormat, body []byte) *types.NewAPIError {
-	if len(p.levels.Disabled) == 0 {
-		return nil
-	}
-	// Match the wire values themselves. The log extractor also assigns
-	// levels to budgets and adaptive modes that have no explicit effort.
+// Only named levels are policy inputs. Numeric budgets, prompts, tool
+// arguments and arbitrary metadata are not reasoning controls.
+func reasoningPaths(format types.RelayFormat, doc *ojson.Doc) []string {
 	paths := []string{reasoningParam(format)}
 	switch format {
 	case types.RelayFormatOpenAI:
 		paths = append(paths, "reasoning.effort")
 	case types.RelayFormatGemini:
 		paths = append(paths, "generation_config.thinking_config.thinking_level")
+	case types.RelayFormatOpenAIResponses, types.RelayFormatOpenAIResponsesCompaction:
+		if input := doc.Get("input"); input.IsArray() {
+			input.ForEach(func(index, item ojson.Result) bool {
+				if item.Get("type").Str == "configuration_update" && strings.TrimSpace(item.Get("reasoning.effort").Str) != "" {
+					paths = append(paths, "input."+strconv.FormatInt(index.Int(), 10)+".reasoning.effort")
+				}
+				return true
+			})
+		}
 	}
-	for _, path := range paths {
-		if v := ojson.GetBytes(body, path); v.Type == ojson.String {
-			if err := p.check(v.String(), path); err != nil {
-				return err
+	return paths
+}
+
+// Effort suffixes are significant on passthrough routes too. Only recognize
+// legacy tails accepted by the host, or explicit CPA-style GPT suffixes.
+func effortSuffix(name string) (string, string) {
+	if model_setting.ShouldPreserveThinkingSuffix(name) {
+		return name, ""
+	}
+	if bare, ok := strings.CutSuffix(name, ")"); ok {
+		if base, suffix, found := strings.Cut(bare, "("); found && strings.HasPrefix(base, "gpt-") {
+			if level, err := reasoning.ParseEffort(suffix); err == nil && level != "" {
+				return base, string(level)
 			}
 		}
 	}
+	return name, helper.ExplicitModelModifierEffort(name)
+}
+
+func mappedEffortModel(name, source, target string) string {
+	if base, ok := strings.CutSuffix(name, "("+source+")"); ok {
+		return base + "(" + target + ")"
+	}
+	spec := reasoning.ParseModelModifiers(name)
+	if spec.HasModifiers() {
+		parts := strings.Split(name[len(spec.Base)+1:], "@")
+		for i, modifier := range spec.Modifiers {
+			if modifier.Key == "effort" && strings.EqualFold(strings.TrimSpace(modifier.Value), source) {
+				parts[i] = "effort:" + target
+			}
+		}
+		return mappedEffortModel(spec.Base, source, target) + "@" + strings.Join(parts, "@")
+	}
+	if base, ok := strings.CutSuffix(name, "-"+source); ok && helper.ExplicitModelModifierEffort(name) == source {
+		return base + "-" + target
+	}
+	return name
+}
+
+const turnMetadataPath = "client_metadata.x-codex-turn-metadata"
+
+func (p reasoningPolicy) rewrite(c *gin.Context, format types.RelayFormat, body []byte, mapping *relaycommon.ReasoningMapping) ([]byte, *types.NewAPIError) {
+	if len(p.levels.Disabled) == 0 && mapping == nil {
+		return body, nil
+	}
+	doc := ojson.NewDoc(body)
+	paths := reasoningPaths(format, doc)
+	meta := doc.Get(turnMetadataPath)
+	// A new response.create can reuse an old handshake. Per-turn metadata
+	// always wins; never infer this turn's UI mode from a previous WS turn.
+	selected := ojson.Get(meta.Str, "reasoning_effort").Str
+	if selected == "" && c.Request.Method != http.MethodGet {
+		selected = ojson.Get(c.Request.Header.Get(relaycommon.CodexTurnMetadata), "reasoning_effort").Str
+	}
+	selected = strings.ToLower(strings.TrimSpace(selected))
+	changed := false
+	current := ""
+	previousTarget := ""
+	if mapping != nil {
+		previousTarget = mapping.Target
+	}
+	for i, path := range paths {
+		raw := doc.Get(path)
+		if raw.Type != ojson.String || raw.Str == "" {
+			continue
+		}
+		effort := strings.ToLower(strings.TrimSpace(raw.Str))
+		if denial := p.check(effort, path); denial != nil {
+			return nil, denial
+		}
+		source := effort
+		// CLI 0.179 emits the resolved provider value for these two modes.
+		// The metadata describes only the latest update, never historical ones.
+		isUltra := selected == "ultra" && (effort == "xhigh" || effort == "max")
+		isPersistent := selected == "persistent" && effort == "disabled"
+		if i == len(paths)-1 && (isUltra || isPersistent) {
+			source = selected
+			if denial := p.check(source, path); denial != nil {
+				return nil, denial
+			}
+		}
+		if mapping == nil {
+			continue
+		}
+		target := mapping.Targets[source]
+		// The configured target for the active turn survives channel overrides.
+		// Earlier configuration updates keep their own individual mappings.
+		if previousTarget != "" && i == len(paths)-1 {
+			target = previousTarget
+		}
+		if target != "" && target != effort {
+			if denial := p.check(target, path); denial != nil {
+				return nil, denial
+			}
+			if format == types.RelayFormatGemini && raw.Str == strings.ToUpper(raw.Str) {
+				target = strings.ToUpper(target)
+			}
+			changed = true
+			if err := doc.Set(path, target); err != nil {
+				return nil, reasoningMappingError(err)
+			}
+		}
+		current = source
+		if target != "" {
+			mapping.Target = strings.ToLower(target)
+		} else {
+			mapping.Target = ""
+		}
+	}
+	if mapping == nil {
+		return body, nil
+	}
+	name := doc.Get("model").Str
+	_, suffix := effortSuffix(name)
+	if target := mapping.Targets[suffix]; target != "" {
+		if denial := p.check(target, "model"); denial != nil {
+			return nil, denial
+		}
+		if mapped := mappedEffortModel(name, suffix, target); mapped != name {
+			if err := doc.Set("model", mapped); err != nil {
+				return nil, reasoningMappingError(err)
+			}
+			changed = true
+			current = suffix
+			mapping.Target = target
+		}
+	}
+	if mapping.Requested == "" {
+		mapping.Requested = current
+	}
+	if meta.Type == ojson.String {
+		updated, err := mapping.TurnMetadata(meta.Str)
+		if err != nil {
+			return nil, reasoningMappingError(err)
+		}
+		if updated != meta.Str {
+			changed = true
+			if err := doc.Set(turnMetadataPath, updated); err != nil {
+				return nil, reasoningMappingError(err)
+			}
+		}
+	}
+	if !changed {
+		return body, nil
+	}
+	return doc.Bytes(), nil
+}
+
+func reasoningMappingError(err error) *types.NewAPIError {
+	return types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+}
+
+const originalReasoningBodyKey = "relay.original_reasoning_body"
+
+// MapReasoningRequest runs after ingress, before the validated DTO and billing
+// snapshot are built. Keep an immutable source for retries onto other aliases.
+func MapReasoningRequest(c *gin.Context, format types.RelayFormat) (bool, *types.NewAPIError) {
+	mapping := relaycommon.CurrentReasoningMapping(c)
+	policy, ok := c.Get(reasoningPolicyKey)
+	if !ok || mapping == nil && len(policy.(reasoningPolicy).levels.Disabled) == 0 {
+		return false, nil
+	}
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return false, reasoningMappingError(err)
+	}
+	raw, err := storage.Bytes()
+	if err != nil {
+		return false, reasoningMappingError(err)
+	}
+	updated, denial := policy.(reasoningPolicy).rewrite(c, format, raw, mapping)
+	if denial != nil {
+		return false, denial
+	}
+	if bytes.Equal(updated, raw) {
+		return false, nil
+	}
+	if _, saved := c.Get(originalReasoningBodyKey); !saved {
+		c.Set(originalReasoningBodyKey, raw)
+	}
+	return true, replaceReasoningBody(c, updated)
+}
+
+func replaceReasoningBody(c *gin.Context, data []byte) *types.NewAPIError {
+	if requestplugin.OverBodyLimit(data) {
+		return types.NewErrorWithStatusCode(common.ErrRequestBodyTooLarge, types.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, types.ErrOptionWithSkipRetry())
+	}
+	stored, err := common.CreateBodyStorage(data)
+	if err != nil {
+		return types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
+	}
+	common.CleanupBodyStorage(c)
+	c.Set(common.KeyBodyStorage, stored)
+	c.Set(common.KeyRequestBody, nil)
+	c.Request.Body = io.NopCloser(stored)
+	c.Request.ContentLength = int64(len(data))
 	return nil
+}
+
+func RestoreReasoningRequest(c *gin.Context) (bool, *types.NewAPIError) {
+	raw, ok := c.Get(originalReasoningBodyKey)
+	if !ok {
+		return false, nil
+	}
+
+	return true, replaceReasoningBody(c, raw.([]byte))
 }
 
 // CheckReasoningRequest is called after model access and channel selection.
@@ -119,17 +329,33 @@ func CheckReasoningRequest(c *gin.Context, format types.RelayFormat, name string
 		_ = common.UnmarshalJsonStr(mapping, &aliases)
 	}
 	names := model.ReasoningModelNames(name, aliases)
+	for _, key := range names {
+		if strings.HasSuffix(key, ")") {
+			if base, _ := effortSuffix(key); base != key && !slices.Contains(names, base) {
+				names = append(names, base)
+			}
+		}
+	}
 	policies, err := model.LoadReasoningPolicies(c.Request.Context(), names)
 	if err != nil {
 		return types.NewErrorWithStatusCode(errors.New("Failed to check reasoning effort availability."), types.ErrorCodeQueryDataError, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
 	}
 	p := reasoningPolicy{name: name, names: names, levels: model.EffectiveReasoningLevels(policies, names)}
 	c.Set(reasoningPolicyKey, p)
+	var mapping *relaycommon.ReasoningMapping
+	if len(p.levels.Mapping) > 0 {
+		mapping = &relaycommon.ReasoningMapping{Targets: p.levels.Mapping}
+	}
+	c.Set(relaycommon.ReasoningMappingKey, mapping)
 	if len(p.levels.Disabled) == 0 {
 		return nil
 	}
 	for _, key := range names {
-		if apiErr := p.check(helper.ExplicitModelModifierEffort(key), "model"); apiErr != nil {
+		_, source := effortSuffix(key)
+		if apiErr := p.check(p.levels.Mapping[source], "model"); apiErr != nil {
+			return apiErr
+		}
+		if apiErr := p.check(source, "model"); apiErr != nil {
 			return apiErr
 		}
 	}
@@ -144,47 +370,49 @@ func CheckReasoningRequest(c *gin.Context, format types.RelayFormat, name string
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
 	}
-	return p.checkBody(format, data)
+	_, denial := p.rewrite(c, format, data, nil)
+	return denial
 }
 
 // Check the serialized request after conversion, overrides and finalization.
 // A channel may replace the outgoing model as well as the effort.
-func checkOutboundReasoning(c *gin.Context, info *relaycommon.RelayInfo, body []byte) *types.NewAPIError {
+func mapOutboundReasoning(c *gin.Context, info *relaycommon.RelayInfo, body []byte) ([]byte, *types.NewAPIError) {
 	value, ok := c.Get(reasoningPolicyKey)
 	if !ok {
-		return nil
+		return body, nil
 	}
 	p := value.(reasoningPolicy)
+	mapping := relaycommon.CurrentReasoningMapping(c)
 	target := ojson.GetBytes(body, "model").String()
 	if target != "" && !slices.Contains(p.names, target) {
 		names := model.ReasoningModelNames(target, nil)
 		policies, err := model.LoadReasoningPolicies(c.Request.Context(), names)
 		if err != nil {
-			return types.NewErrorWithStatusCode(errors.New("Failed to check reasoning effort availability."), types.ErrorCodeQueryDataError, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
+			return nil, types.NewErrorWithStatusCode(errors.New("Failed to check reasoning effort availability."), types.ErrorCodeQueryDataError, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
 		}
 		levels := model.EffectiveReasoningLevels(policies, names)
 		if len(p.levels.Supported) == 0 {
 			p.levels.Supported = levels.Supported
 		}
 		p.levels.Disabled = append(slices.Clone(p.levels.Disabled), levels.Disabled...)
+		if len(levels.Mapping) > 0 {
+			p.levels.MergeEffortMappings(levels.Mapping)
+			if mapping == nil {
+				mapping = &relaycommon.ReasoningMapping{Targets: p.levels.Mapping}
+				c.Set(relaycommon.ReasoningMappingKey, mapping)
+			}
+		}
 	}
-	if len(p.levels.Disabled) == 0 {
-		return nil
+	if len(p.levels.Disabled) == 0 && mapping == nil {
+		return body, nil
 	}
-	if err := p.check(helper.ExplicitModelModifierEffort(target), "model"); err != nil {
-		return err
+	_, suffix := effortSuffix(target)
+	if err := p.check(suffix, "model"); err != nil {
+		return nil, err
 	}
-	return p.checkBody(info.GetFinalRequestRelayFormat(), body)
-}
-
-func checkPassthroughReasoning(c *gin.Context, info *relaycommon.RelayInfo, storage common.BodyStorage) *types.NewAPIError {
-	value, ok := c.Get(reasoningPolicyKey)
-	if !ok || len(value.(reasoningPolicy).levels.Disabled) == 0 {
-		return nil
+	updated, denial := p.rewrite(c, info.GetFinalRequestRelayFormat(), body, mapping)
+	if denial == nil && mapping != nil && mapping.Target != "" {
+		info.SetReasoningEffort(mapping.Target)
 	}
-	data, err := storage.Bytes()
-	if err != nil {
-		return types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
-	}
-	return checkOutboundReasoning(c, info, data)
+	return updated, denial
 }

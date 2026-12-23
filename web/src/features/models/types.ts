@@ -47,6 +47,7 @@ export interface ModelChannelConnection {
 export type ModelSquareState = 'visible' | 'unavailable' | 'hidden' | 'partial'
 
 export interface ModelReasoning {
+  effort_mapping?: Record<string, string>
   model_name: string
   supported_efforts: string[]
   disabled_efforts: string[]
