@@ -371,6 +371,8 @@ docker run --name new-api -d --restart always \
   calciumion/new-api:latest
 ```
 
+**Si vous utilisez déjà Compose**, ajoutez `stop_grace_period: 3m` au service `new-api` dans votre fichier `docker-compose.yml`. Le téléchargement de la nouvelle image ne modifie pas ce fichier. Lors de la première mise à niveau, exécutez `docker compose up -d --timeout 180 new-api` pour laisser à l’ancien conteneur jusqu’à trois minutes pour terminer les requêtes en cours et enregistrer les mises à jour en attente dans la base de données.
+
 **Utilisation de MySQL:**
 ```bash
 docker run --name new-api -d --restart always \

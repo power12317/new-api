@@ -12,10 +12,13 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/cachex"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -215,6 +218,128 @@ func TestExtractChannelAffinityValue_JSONFile(t *testing.T) {
 	}
 }
 
+func TestChannelAffinityCacheSessionIdentity(t *testing.T) {
+	setting := operation_setting.GetChannelAffinitySetting()
+	previous, memory := *setting, common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = true
+	rule := operation_setting.ChannelAffinityRule{
+		Name: "session-identity", ModelRegex: []string{"^gpt-.*$"}, IncludeRuleName: true,
+		KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "gjson", Path: "prompt_cache_key"}},
+	}
+	setting.Enabled, setting.Rules = true, []operation_setting.ChannelAffinityRule{rule}
+	t.Cleanup(func() {
+		_, _ = getChannelAffinityCache().DeleteByPrefix(rule.Name)
+		*setting, common.MemoryCacheEnabled = previous, memory
+	})
+
+	for _, request := range []struct {
+		topic   string
+		channel int
+		hit     bool
+	}{
+		{"thread-a", 34, false},
+		{"thread-b", 41, false},
+		{"thread-a", 34, true},
+	} {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"prompt_cache_key":"`+request.topic+`"}`))
+		t.Cleanup(func() {
+			ReleaseChannelAffinitySelection(ctx)
+			common.CleanupBodyStorage(ctx)
+		})
+		ctx.Set("id", 3)
+		ctx.Set("username", "affinity-user")
+		ctx.Set("token_id", 126)
+		ctx.Set("token_name", "development")
+		channelID, hit := GetPreferredChannelByAffinity(ctx, "gpt-5", "default")
+		require.Equal(t, request.hit, hit)
+		if hit {
+			assert.Equal(t, request.channel, channelID)
+		}
+		RecordChannelAffinity(ctx, request.channel)
+	}
+	list, err := ListChannelAffinityCacheEntries(1, 10, "affinity-user", rule.Name, 0)
+	require.NoError(t, err)
+	require.Len(t, list.Entries, 2)
+	assert.Equal(t, "session-identity:thread-a", list.Entries[0].KeySuffix)
+	assert.Equal(t, 34, list.Entries[0].ChannelID)
+	assert.Equal(t, "session-identity:thread-b", list.Entries[1].KeySuffix)
+	assert.Equal(t, 41, list.Entries[1].ChannelID)
+	for _, entry := range list.Entries {
+		assert.Equal(t, 3, entry.UserID)
+		assert.Equal(t, "affinity-user", entry.Username)
+		assert.Equal(t, 126, entry.TokenID)
+		assert.Equal(t, "development", entry.TokenName)
+	}
+	for _, query := range []string{"development", "126"} {
+		list, err := ListChannelAffinityCacheEntries(1, 10, query, rule.Name, 0)
+		require.NoError(t, err)
+		assert.Equal(t, 2, list.Total, query)
+	}
+}
+
+func TestChannelAffinityRedisLegacySessionUpgradeAndEdit(t *testing.T) {
+	db := setupChannelSelectAutoGroupsTest(t)
+	createChannelSelectAutoGroupsChannel(t, db, 41, "default", "gpt-5")
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr(), MaxRetries: -1})
+	previousCache := getChannelAffinityCache()
+	setting := operation_setting.GetChannelAffinitySetting()
+	previous := *setting
+	t.Cleanup(func() {
+		channelAffinityCache = previousCache
+		*setting = previous
+		assert.NoError(t, client.Close())
+	})
+	channelAffinityCache = cachex.NewHybridCache(cachex.HybridCacheConfig[channelAffinityBinding]{
+		Namespace: cachex.Namespace(channelAffinityCacheNamespace),
+		Redis:     client, RedisCodec: channelAffinityBindingCodec{},
+	})
+	setting.Enabled = true
+	setting.Rules = []operation_setting.ChannelAffinityRule{{
+		Name: "mixed", IncludeRuleName: true, ModelRegex: []string{"^gpt-.*$"},
+		KeySources: []operation_setting.ChannelAffinityKeySource{
+			{Type: "request_header", Key: "Thread_id"},
+			{Type: "context_int", Key: "token_id"},
+		},
+	}}
+	key := channelAffinityCache.FullKey("mixed:123")
+	require.NoError(t, server.Set(key, "34"))
+	list, err := ListChannelAffinityCacheEntries(1, 10, "", "mixed", 34)
+	require.NoError(t, err)
+	require.Len(t, list.Entries, 1)
+	assert.Zero(t, list.Entries[0].TokenID)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	ctx.Request.Header.Set("Thread_id", "123")
+	ctx.Set("id", 7)
+	ctx.Set("username", "tester")
+	ctx.Set("token_id", 79)
+	ctx.Set("token_name", "desktop")
+	ctx.Set("token_key", "private-credential")
+	t.Cleanup(func() { ReleaseChannelAffinitySelection(ctx) })
+	channel, hit := GetPreferredChannelByAffinity(ctx, "gpt-5", "default")
+	require.True(t, hit)
+	require.Equal(t, 34, channel)
+	RecordChannelAffinity(ctx, channel)
+	raw, err := server.Get(key)
+	require.NoError(t, err)
+	assert.NotContains(t, raw, "private-credential")
+	require.NoError(t, UpdateChannelAffinityCacheEntry(key, 41, 60))
+	list, err = ListChannelAffinityCacheEntries(1, 10, "tester", "mixed", 41)
+	require.NoError(t, err)
+	require.Len(t, list.Entries, 1)
+	entry := list.Entries[0]
+	assert.Equal(t, 7, entry.UserID)
+	assert.Equal(t, 79, entry.TokenID)
+	assert.Equal(t, "desktop", entry.TokenName)
+	assert.Equal(t, 1, GetChannelAffinityCacheStats().ByChannelID[41])
+	server.FastForward(time.Minute)
+	list, err = ListChannelAffinityCacheEntries(1, 10, "", "", 0)
+	require.NoError(t, err)
+	assert.Empty(t, list.Entries)
+}
+
 func TestGetPreferredChannelByAffinity_RequestHeaderKeySource(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -233,7 +358,7 @@ func TestGetPreferredChannelByAffinity_RequestHeaderKeySource(t *testing.T) {
 	cacheKeySuffix := buildChannelAffinityCacheKeySuffix(rule, "gpt-5", "default", affinityValue)
 
 	cache := getChannelAffinityCache()
-	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, 9528, time.Minute))
+	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, channelAffinityBinding{ChannelID: 9528}, time.Minute))
 	t.Cleanup(func() {
 		_, _ = cache.DeleteMany([]string{cacheKeySuffix})
 	})
@@ -304,7 +429,7 @@ func TestGetPreferredChannelByAffinitySerializesConcurrentMisses(t *testing.T) {
 		}{id: id, found: hit}
 	}()
 
-	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, 4321, time.Minute))
+	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, channelAffinityBinding{ChannelID: 4321}, time.Minute))
 	ReleaseChannelAffinitySelection(first)
 	select {
 	case got := <-result:
@@ -321,7 +446,7 @@ func TestClearCurrentChannelAffinityCache(t *testing.T) {
 	cacheKeySuffix := fmt.Sprintf("codex cli trace:default:clear-current-%d", time.Now().UnixNano())
 	cacheKeyFull := channelAffinityCacheNamespace + ":" + cacheKeySuffix
 	cache := getChannelAffinityCache()
-	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, 9527, time.Minute))
+	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, channelAffinityBinding{ChannelID: 9527}, time.Minute))
 	t.Cleanup(func() {
 		_, _ = cache.DeleteMany([]string{cacheKeySuffix})
 	})
@@ -362,7 +487,7 @@ func TestChannelAffinityHitCodexTemplatePassHeadersEffective(t *testing.T) {
 	cacheKeySuffix := buildChannelAffinityCacheKeySuffix(*codexRule, "gpt-5", "default", affinityValue)
 
 	cache := getChannelAffinityCache()
-	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, 9527, time.Minute))
+	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, channelAffinityBinding{ChannelID: 9527}, time.Minute))
 	t.Cleanup(func() {
 		_, _ = cache.DeleteMany([]string{cacheKeySuffix})
 	})
@@ -493,7 +618,7 @@ func TestSessionRulesInheritOrOverrideGlobalDefault(t *testing.T) {
 				key := t.Name()
 				cacheKey := buildChannelAffinityCacheKeySuffix(rule, "test-model", "default", key)
 				cache := getChannelAffinityCache()
-				require.NoError(t, cache.SetWithTTL(cacheKey, 1, time.Minute))
+				require.NoError(t, cache.SetWithTTL(cacheKey, channelAffinityBinding{ChannelID: 1}, time.Minute))
 				t.Cleanup(func() { _, err := cache.DeleteMany([]string{cacheKey}); assert.NoError(t, err) })
 				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 				ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
@@ -526,7 +651,7 @@ func TestSessionRulesInheritOrOverrideGlobalDefault(t *testing.T) {
 					cached, found, err := cache.Get(cacheKey)
 					require.NoError(t, err)
 					assert.True(t, found)
-					assert.Equal(t, 1, cached, "off does not refresh session bindings")
+					assert.Equal(t, 1, cached.ChannelID, "off does not refresh session bindings")
 					_, err = cache.DeleteMany([]string{cacheKey})
 					require.NoError(t, err)
 					RecordChannelAffinity(ctx, 9)

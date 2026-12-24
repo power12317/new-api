@@ -11,11 +11,11 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/cachex"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/match"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
@@ -37,12 +37,11 @@ const (
 
 var (
 	channelAffinityCacheOnce sync.Once
-	channelAffinityCache     *cachex.HybridCache[int]
+	channelAffinityCache     *cachex.HybridCache[channelAffinityBinding]
 
 	channelAffinityUsageCacheStatsOnce  sync.Once
 	channelAffinityUsageCacheStatsCache *cachex.HybridCache[ChannelAffinityUsageCacheCounters]
 
-	channelAffinityRegexCache     sync.Map // map[string]*regexp.Regexp
 	channelAffinitySelectionLocks [256]sync.Mutex
 )
 
@@ -111,7 +110,31 @@ type ChannelAffinityCacheList struct {
 	Total   int                         `json:"total"`
 }
 
-func getChannelAffinityCache() *cachex.HybridCache[int] {
+// Store the last successful request's identity with the channel. It expires
+// with the binding and never participates in the routing key.
+type channelAffinityBinding struct {
+	ChannelID int    `json:"channel_id"`
+	UserID    int    `json:"user_id,omitempty"`
+	Username  string `json:"username,omitempty"`
+	TokenID   int    `json:"token_id,omitempty"`
+	TokenName string `json:"token_name,omitempty"`
+}
+
+type channelAffinityBindingCodec struct {
+	cachex.JSONCodec[channelAffinityBinding]
+}
+
+func (codec channelAffinityBindingCodec) Decode(raw string) (channelAffinityBinding, error) {
+	// Older Redis entries contain just the decimal channel ID.
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "{") {
+		return codec.JSONCodec.Decode(raw)
+	}
+	id, err := strconv.Atoi(raw)
+	return channelAffinityBinding{ChannelID: id}, err
+}
+
+func getChannelAffinityCache() *cachex.HybridCache[channelAffinityBinding] {
 	channelAffinityCacheOnce.Do(func() {
 		setting := operation_setting.GetChannelAffinitySetting()
 		capacity := setting.MaxEntries
@@ -123,15 +146,15 @@ func getChannelAffinityCache() *cachex.HybridCache[int] {
 			defaultTTLSeconds = 3600
 		}
 
-		channelAffinityCache = cachex.NewHybridCache[int](cachex.HybridCacheConfig[int]{
+		channelAffinityCache = cachex.NewHybridCache[channelAffinityBinding](cachex.HybridCacheConfig[channelAffinityBinding]{
 			Namespace: cachex.Namespace(channelAffinityCacheNamespace),
 			Redis:     common.RDB,
 			RedisEnabled: func() bool {
 				return common.RedisEnabled && common.RDB != nil
 			},
-			RedisCodec: cachex.IntCodec{},
-			Memory: func() *hot.HotCache[string, int] {
-				return hot.NewHotCache[string, int](hot.LRU, capacity).
+			RedisCodec: channelAffinityBindingCodec{},
+			Memory: func() *hot.HotCache[string, channelAffinityBinding] {
+				return hot.NewHotCache[string, channelAffinityBinding](hot.LRU, capacity).
 					WithTTL(time.Duration(defaultTTLSeconds) * time.Second).
 					WithJanitor().
 					Build()
@@ -223,8 +246,8 @@ func GetChannelAffinityCacheStats() ChannelAffinityCacheStats {
 		common.SysError(fmt.Sprintf("channel affinity cache bulk get failed: err=%v", valuesErr))
 	}
 	for _, k := range keys {
-		if channelID, found := values[k]; found {
-			byChannelID[channelID]++
+		if binding, found := values[k]; found {
+			byChannelID[binding.ChannelID]++
 		}
 		prefix := channelAffinityCacheNamespace + ":"
 		if !strings.HasPrefix(k, prefix) {
@@ -373,15 +396,12 @@ func channelAffinityRuleByName(name string) *operation_setting.ChannelAffinityRu
 }
 
 func channelAffinityIsTokenIDRule(rule *operation_setting.ChannelAffinityRule) bool {
-	if rule == nil {
+	// A numeric session key in a mixed-source rule may be unrelated to a token.
+	if rule == nil || len(rule.KeySources) != 1 {
 		return false
 	}
-	for _, source := range rule.KeySources {
-		if source.Type == "context_int" && strings.TrimSpace(source.Key) == "token_id" {
-			return true
-		}
-	}
-	return false
+	source := rule.KeySources[0]
+	return source.Type == "context_int" && strings.TrimSpace(source.Key) == "token_id"
 }
 
 // ListChannelAffinityCacheEntries returns live bindings for the admin cache manager.
@@ -412,7 +432,7 @@ func ListChannelAffinityCacheEntries(page, pageSize int, query, ruleName string,
 		return ChannelAffinityCacheList{}, valuesErr
 	}
 	for _, fullKey := range keys {
-		value, found := values[fullKey]
+		binding, found := values[fullKey]
 		if !found {
 			continue
 		}
@@ -421,7 +441,7 @@ func ListChannelAffinityCacheEntries(page, pageSize int, query, ruleName string,
 		if ruleName != "" && parsed.ruleName != ruleName {
 			continue
 		}
-		if channelID > 0 && value != channelID {
+		if channelID > 0 && binding.ChannelID != channelID {
 			continue
 		}
 		entry := ChannelAffinityCacheEntry{
@@ -433,15 +453,19 @@ func ListChannelAffinityCacheEntries(page, pageSize int, query, ruleName string,
 			AffinityValue:  parsed.affinityValue,
 			KeyHint:        buildChannelAffinityKeyHint(parsed.affinityValue),
 			KeyFingerprint: affinityFingerprint(parsed.affinityValue),
-			ChannelID:      value,
+			ChannelID:      binding.ChannelID,
+			UserID:         binding.UserID,
+			Username:       binding.Username,
+			TokenID:        binding.TokenID,
+			TokenName:      binding.TokenName,
 		}
 		if ttl, ttlErr := cache.TTL(fullKey); ttlErr == nil && ttl > 0 {
 			entry.TTLSeconds = int64(ttl / time.Second)
 		}
-		if channel, channelErr := model.CacheGetChannel(value); channelErr == nil && channel != nil {
+		if channel, channelErr := model.CacheGetChannel(binding.ChannelID); channelErr == nil && channel != nil {
 			entry.ChannelName = channel.Name
 		}
-		if rule := channelAffinityRuleByName(parsed.ruleName); channelAffinityIsTokenIDRule(rule) {
+		if entry.TokenID == 0 && entry.UserID == 0 && channelAffinityIsTokenIDRule(channelAffinityRuleByName(parsed.ruleName)) {
 			if tokenID, parseErr := strconv.Atoi(parsed.affinityValue); parseErr == nil && tokenID > 0 {
 				token, tokenFound := tokenCache[tokenID]
 				if !tokenFound {
@@ -467,7 +491,7 @@ func ListChannelAffinityCacheEntries(page, pageSize int, query, ruleName string,
 				parsed.affinityValue,
 				entry.Username,
 				entry.TokenName,
-				strconv.Itoa(value),
+				strconv.Itoa(entry.ChannelID),
 				strconv.Itoa(entry.UserID),
 				strconv.Itoa(entry.TokenID),
 			}, " "))
@@ -522,31 +546,16 @@ func UpdateChannelAffinityCacheEntry(key string, channelID, ttlSeconds int) erro
 	if ttlSeconds <= 0 {
 		ttlSeconds = 3600
 	}
-	return getChannelAffinityCache().SetWithTTL(key, channelID, time.Duration(ttlSeconds)*time.Second)
-}
-
-func matchAnyRegexCached(patterns []string, s string) bool {
-	if len(patterns) == 0 || s == "" {
-		return false
+	cache := getChannelAffinityCache()
+	binding, found, err := cache.Get(key)
+	if err != nil {
+		return err
 	}
-	for _, pattern := range patterns {
-		if pattern == "" {
-			continue
-		}
-		re, ok := channelAffinityRegexCache.Load(pattern)
-		if !ok {
-			compiled, err := regexp.Compile(pattern)
-			if err != nil {
-				continue
-			}
-			re = compiled
-			channelAffinityRegexCache.Store(pattern, re)
-		}
-		if re.(*regexp.Regexp).MatchString(s) {
-			return true
-		}
+	if !found {
+		return fmt.Errorf("缓存条目不存在或已过期")
 	}
-	return false
+	binding.ChannelID = channelID
+	return cache.SetWithTTL(key, binding, time.Duration(ttlSeconds)*time.Second)
 }
 
 func matchAnyIncludeFold(patterns []string, s string) bool {
@@ -841,10 +850,10 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 	}
 
 	for _, rule := range setting.Rules {
-		if !matchAnyRegexCached(rule.ModelRegex, modelName) {
+		if !match.Regex.Any(modelName, rule.ModelRegex) {
 			continue
 		}
-		if len(rule.PathRegex) > 0 && !matchAnyRegexCached(rule.PathRegex, path) {
+		if len(rule.PathRegex) > 0 && !match.Regex.Any(path, rule.PathRegex) {
 			continue
 		}
 		if len(rule.UserAgentInclude) > 0 && !matchAnyIncludeFold(rule.UserAgentInclude, userAgent) {
@@ -862,7 +871,7 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		if affinityValue == "" {
 			continue
 		}
-		if rule.ValueRegex != "" && !matchAnyRegexCached([]string{rule.ValueRegex}, affinityValue) {
+		if rule.ValueRegex != "" && !match.Regex.Match(affinityValue, rule.ValueRegex) {
 			continue
 		}
 
@@ -896,7 +905,7 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		}
 		cache := getChannelAffinityCache()
 		beginChannelAffinitySelection(c, cacheKeyFull)
-		channelID, found, err := cache.Get(cacheKeySuffix)
+		binding, found, err := cache.Get(cacheKeySuffix)
 		if err != nil {
 			ReleaseChannelAffinitySelection(c)
 			common.SysError(common.LogText("channel affinity cache get failed: key=%s, err=%v", cacheKeyFull, err))
@@ -904,7 +913,7 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		}
 		if found {
 			ReleaseChannelAffinitySelection(c)
-			return channelID, true
+			return binding.ChannelID, true
 		}
 		return 0, false
 	}
@@ -1036,7 +1045,14 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 		ttlSeconds = 3600
 	}
 	cache := getChannelAffinityCache()
-	if err := cache.SetWithTTL(cacheKey, channelID, time.Duration(ttlSeconds)*time.Second); err != nil {
+	binding := channelAffinityBinding{
+		ChannelID: channelID,
+		UserID:    c.GetInt("id"),
+		Username:  c.GetString("username"),
+		TokenID:   c.GetInt("token_id"),
+		TokenName: c.GetString("token_name"),
+	}
+	if err := cache.SetWithTTL(cacheKey, binding, time.Duration(ttlSeconds)*time.Second); err != nil {
 		common.SysError(common.LogText("channel affinity cache set failed: key=%s, err=%v", cacheKey, err))
 	}
 	ReleaseChannelAffinitySelection(c)

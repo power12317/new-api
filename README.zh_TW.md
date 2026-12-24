@@ -370,6 +370,8 @@ docker run --name new-api -d --restart always \
   calciumion/new-api:latest
 ```
 
+**既有 Compose 部署**請在本機 `docker-compose.yml` 的 `new-api` 服務下加入 `stop_grace_period: 3m`。只拉取新映像不會更新此設定。首次重建時執行 `docker compose up -d --timeout 180 new-api`，讓舊容器也有 3 分鐘完成處理中的請求，並將剩餘的批次更新寫入資料庫。
+
 **使用 MySQL：**
 ```bash
 docker run --name new-api -d --restart always \

@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { StaticDataTable } from '@/components/data-table'
+import { StaticDataTable, TruncatedCell } from '@/components/data-table'
 import { Dialog } from '@/components/dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -157,21 +157,35 @@ export function CacheEntriesDialog(props: Props) {
             {
               id: 'identity',
               header: t('Affinity Identity'),
-              cell: (entry) => (
-                <div className='space-y-0.5 text-xs'>
-                  <div>
-                    {entry.username ||
-                      entry.token_name ||
-                      entry.key_hint ||
-                      '-'}
+              cellClassName: 'max-w-[240px] text-xs',
+              cell: (entry) => {
+                const user = [
+                  entry.user_id && `${t('User')} #${entry.user_id}`,
+                  entry.username,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
+                const token = [
+                  entry.token_id && `${t('Token')} #${entry.token_id}`,
+                  entry.token_name,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
+                if (!user && !token) return entry.key_hint || '-'
+                return (
+                  <div className='space-y-0.5'>
+                    {user && <TruncatedCell tabIndex={0}>{user}</TruncatedCell>}
+                    {token && (
+                      <TruncatedCell
+                        className='text-muted-foreground'
+                        tabIndex={0}
+                      >
+                        {token}
+                      </TruncatedCell>
+                    )}
                   </div>
-                  {entry.user_id ? (
-                    <div className='text-muted-foreground'>
-                      User #{entry.user_id} · Token #{entry.token_id}
-                    </div>
-                  ) : null}
-                </div>
-              ),
+                )
+              },
             },
             {
               id: 'scope',

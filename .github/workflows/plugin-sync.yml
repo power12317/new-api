@@ -1,0 +1,36 @@
+name: Check plugin sync
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.repository == 'power12317/new-api'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out selected fork revision
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check out the official plugin marketplace
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: QuantumNous/new-api-plugins
+          ref: main
+          path: new-api-plugins
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify built-in plugins and API contract
+        env:
+          GOWORK: 'off'
+          PLUGIN_REPOSITORY: ${{ github.workspace }}/new-api-plugins
+        run: go test -mod=readonly -count=1 ./.github/release
